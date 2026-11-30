@@ -949,8 +949,24 @@ function trackPlanEdit(client, nextDays, opts) {
 
 // "Registrar revisão": o treinador conferiu o plano inteiro. Todos os dias contam como
 // atualizados (círculos cheios até o aluno treinar de novo).
-function stampAllDays(days, now) {
-  return (days || []).map((d) => ({ ...d, updatedAt: now }));
+// Não mexe em dia que já está cheio (atualização anterior ainda não treinada) nem em dia
+// que o aluno JÁ treinou nesta semana: esse não foi atualizado, só continua como estava.
+function stampAllDays(days, now, client) {
+  const weekKey = weekKeyOf(localDateKey(new Date(now)));
+  return (days || []).map((d) => {
+    if (!client) return { ...d, updatedAt: now };
+    const filled = !!d.updatedAt && !dayExecutedSince(client, d);
+    return filled || dayExecutedInWeek(client, d, weekKey) ? d : { ...d, updatedAt: now };
+  });
+}
+
+// o aluno treinou esse dia (de verdade, não digitado pelo treinador) na semana `weekKey`?
+function dayExecutedInWeek(client, day, weekKey) {
+  for (const h of client.history || []) {
+    if (h.tr || h.dayId !== day.id || (!h.repsDone && !h.load)) continue;
+    if ((h.weekKey || weekKeyOf(h.dateKey || weekKey)) === weekKey) return true;
+  }
+  return false;
 }
 
 // entrada avulsa: "revisei e está tudo certo" ou "semana copiada"
@@ -988,6 +1004,11 @@ function planAgoClass(ms, now = Date.now()) {
 function dayExecutedSince(client, day) {
   if (!day.updatedAt) return false;
   const upKey = localDateKey(new Date(day.updatedAt));
+  // carimbo de "Registrar revisão" (mesma hora de uma entrada de revisão) não é edição do
+  // dia: só vale para o que o aluno ainda vai treinar na semana da revisão. Se ele já
+  // treinou esse dia nessa semana, o dia não conta como atualizado.
+  const byReview = (client.planLog || []).some((e) => e.kind === "revisao" && e.at === day.updatedAt);
+  if (byReview && dayExecutedInWeek(client, day, weekKeyOf(upKey))) return true;
   for (const h of client.history || []) {
     if (h.tr || h.dayId !== day.id || (!h.repsDone && !h.load)) continue; // `tr`: digitado pelo treinador, não é treino do aluno
     if (h.at ? h.at > day.updatedAt : (h.dateKey || "") > upKey) return true;
@@ -4769,7 +4790,7 @@ function wireHistory(client) {
     const now = Date.now();
     const total = (latest.days || []).length;
     const entry = { kind: "revisao", summary: `Plano conferido, sem alterações${total ? ` (${total} ${total === 1 ? "dia" : "dias"})` : ""}`, changes: [], note: String(note).trim().slice(0, 400) };
-    saveClient(client.id, { planLog: planLogWithEntry(latest.planLog, entry, now), days: stampAllDays(latest.days, now) });
+    saveClient(client.id, { planLog: planLogWithEntry(latest.planLog, entry, now), days: stampAllDays(latest.days, now, latest) });
   };
   const save = el("hist-note-save");
   if (save) save.onclick = () => {
