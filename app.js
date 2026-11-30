@@ -281,7 +281,8 @@ function cloneDaysWithNewIds(days, resetDone = true, photoPairs = null, carryGho
     // `timerStartedAt` é estado da SESSÃO daquele dia, não faz parte do treino —
     // se ele viajar junto pra uma cópia/semana nova, o treino nasce já marcado
     // como "em andamento", com o cronômetro contando desde outro dia.
-    const { timerStartedAt, ...dayRest } = d;
+    // `updatedAt` também: uma cópia não é uma atualização feita pelo treinador
+    const { timerStartedAt, updatedAt, ...dayRest } = d;
     return {
       ...dayRest,
       id: uid(),
@@ -706,7 +707,7 @@ async function flushPlanSave(clientId) {
   const parentClient = clients.find((c) => c.id === clientId);
   if (!parentClient) return;
   const seq = ++planSaveSeq;
-  const done = saveClient(clientId, { weekPlans: parentClient.weekPlans });
+  const done = saveClient(clientId, parentClient.planLog ? { weekPlans: parentClient.weekPlans, planLog: parentClient.planLog } : { weekPlans: parentClient.weekPlans });
   // sem internet, o Firestore só resolve essa promessa quando reconecta, mas a
   // alteração já está guardada no aparelho e sobe sozinha depois. Por isso o
   // "salvo" aparece na hora; só um erro de verdade muda esse aviso.
@@ -773,7 +774,13 @@ function latestClient(client) {
   return fresh || client;
 }
 
-function updateDays(client, nextDays) {
+// `opts.kind`: "importacao" quando os dias novos vieram de uma importação (só muda o rótulo no histórico)
+function updateDays(client, nextDays, opts) {
+  // Histórico do plano: só o TREINADOR mexendo no plano conta. O que o aluno
+  // registra (carga, reps, "feito", observação, treino curto) nunca passa por aqui
+  // como atualização do plano.
+  const track = isTrainer ? trackPlanEdit(client, nextDays, opts || null) : null;
+  if (track) nextDays = track.days;
   if (client.__planId) {
     // editando um plano de semana futura: atualiza a cópia local e manda salvar
     const parentClient = clients.find((c) => c.id === client.id);
@@ -782,13 +789,235 @@ function updateDays(client, nextDays) {
         p.id === client.__planId ? { ...p, days: nextDays } : p
       );
       parentClient.weekPlans = nextPlans;
+      if (track && track.logChanged) parentClient.planLog = track.log;
       pendingPlanEdit = { clientId: client.id, planId: client.__planId, days: nextDays };
       schedulePlanSave(client.id);
       renderFromSync();
     }
     return;
   }
-  saveClient(client.id, { days: nextDays });
+  saveClient(client.id, track && track.logChanged ? { days: nextDays, planLog: track.log } : { days: nextDays });
+}
+
+// ---------- histórico do plano ----------
+// Cada vez que o treinador salva uma mudança no plano de um aluno, o app guarda
+// uma entrada em `client.planLog` (data, tipo, resumo, o que mudou) e carimba o
+// dia alterado com `updatedAt`. Edições do mesmo dia (mesmo dia do plano, mesma
+// data) viram UMA entrada, comparada com o estado de antes da 1ª edição (`base`,
+// que só existe enquanto o dia não termina). O círculo de cada dia fica cheio
+// enquanto houver atualização sua que o aluno ainda não executou.
+const PLAN_LOG_MAX = 40;
+const WEEKDAY_ORDER = ["segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo"];
+const WEEKDAY_LETTER = ["S", "T", "Q", "Q", "S", "S", "D"];
+const PLAN_LOG_KINDS = { edicao: "Edição", importacao: "Importado", copia: "Semana copiada", revisao: "Revisado, sem alterações" };
+
+function weekdayIndexOfTitle(title) {
+  const t = String(title || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  const m = /\b(segunda|terca|quarta|quinta|sexta|sabado|domingo)\b/.exec(t);
+  return m ? WEEKDAY_ORDER.indexOf(m[1]) : -1;
+}
+
+function planClip(s, n = 80) {
+  const t = String(s || "").trim().replace(/\s+/g, " ");
+  return t.length > n ? t.slice(0, n - 1) + "…" : t;
+}
+
+// o que o treinador prescreve num exercício, em forma comparável
+function exSnap(ex) {
+  const sets = ex.sets || [];
+  const reps = sets.map((s) => String(s.repsGoal ?? s.reps ?? "").trim());
+  const spec = reps.length === 0 ? "sem séries" : reps.every((r) => r === reps[0]) ? `${reps.length} × ${reps[0] || "?"}` : `${reps.length} séries (${reps.map((r) => r || "?").join(" / ")})`;
+  return {
+    id: ex.id,
+    name: String(ex.name || "").trim(),
+    spec,
+    notes: String(ex.notes || "").trim(),
+    loads: sets.map((s, i) => (s.loadSetByTrainer ? `${i}:${s.load || ""}` : "")).filter(Boolean).join("|"),
+    extra: JSON.stringify([ex.muscle || "", ex.synergist || "", ex.videoUrl || "", !!(ex.photoUrl || ex.hasPhoto)]),
+  };
+}
+
+function daySnap(d) {
+  return { id: d.id, title: String(d.title || "").trim(), exs: (d.exercises || []).map(exSnap) };
+}
+
+function diffDaySnap(a, b) {
+  const out = [];
+  const aMap = new Map(a.exs.map((e) => [e.id, e]));
+  const bMap = new Map(b.exs.map((e) => [e.id, e]));
+  for (const e of b.exs) {
+    const o = aMap.get(e.id);
+    if (!o) { out.push({ t: "novo", name: e.name || "Exercício", to: e.spec }); continue; }
+    const d = [];
+    if (o.name !== e.name) d.push({ f: "nome", from: planClip(o.name), to: planClip(e.name) });
+    if (o.spec !== e.spec) d.push({ f: "séries", from: o.spec, to: e.spec });
+    if (o.notes !== e.notes) d.push({ f: "anotação", from: planClip(o.notes), to: planClip(e.notes) });
+    if (o.loads !== e.loads) d.push({ f: "carga" });
+    if (o.extra !== e.extra) d.push({ f: "detalhes" });
+    if (d.length) out.push({ t: "alt", name: e.name || o.name || "Exercício", d });
+  }
+  for (const o of a.exs) if (!bMap.has(o.id)) out.push({ t: "rem", name: o.name || "Exercício" });
+  const keepA = a.exs.filter((e) => bMap.has(e.id)).map((e) => e.id).join();
+  const keepB = b.exs.filter((e) => aMap.has(e.id)).map((e) => e.id).join();
+  if (keepA !== keepB) out.push({ t: "ordem" });
+  if (a.title !== b.title) out.push({ t: "titulo", from: planClip(a.title, 40), to: planClip(b.title, 40) });
+  return out;
+}
+
+function summarizeChanges(ch) {
+  const n = (t) => ch.filter((c) => c.t === t).length;
+  const parts = [];
+  if (n("alt")) parts.push(n("alt") === 1 ? "1 exercício alterado" : `${n("alt")} exercícios alterados`);
+  if (n("novo")) parts.push(n("novo") === 1 ? "1 novo" : `${n("novo")} novos`);
+  if (n("rem")) parts.push(n("rem") === 1 ? "1 removido" : `${n("rem")} removidos`);
+  if (n("ordem")) parts.push("ordem alterada");
+  if (n("titulo")) parts.push("título alterado");
+  return parts.join(", ");
+}
+
+// Calcula o que mudou entre os dias de antes e de depois, carimba os dias
+// alterados e devolve o novo histórico. Não grava nada.
+function applyPlanEdit(prevDays, nextDays, log, optsIn) {
+  const opts = optsIn || {};
+  const now = opts.now || Date.now();
+  const dateKey = localDateKey(new Date(now));
+  const kind = opts.kind || "edicao";
+  const weekKey = opts.weekKey || "";
+  const prevMap = new Map((prevDays || []).map((d) => [d.id, d]));
+  const nextIds = new Set((nextDays || []).map((d) => d.id));
+  let entries = (log || []).map((e) => {
+    if (e.base && e.dateKey !== dateKey) { const { base, ...rest } = e; return rest; }
+    return { ...e };
+  });
+  let logChanged = false;
+  const mkEntry = (e) => ({ id: uid(), at: now, dateKey, ...(weekKey ? { weekKey } : {}), note: "", ...e });
+  const added = [];
+  const days = (nextDays || []).map((d) => {
+    const p = prevMap.get(d.id);
+    if (!p) { added.push(d); return { ...d, updatedAt: now }; }
+    const before = daySnap(p);
+    const after = daySnap(d);
+    if (diffDaySnap(before, after).length === 0) return d;
+    const idx = entries.findIndex((e) => e.kind === "edicao" && e.dayId === d.id && e.dateKey === dateKey && (e.weekKey || "") === weekKey && e.base);
+    const changes = diffDaySnap(idx >= 0 ? entries[idx].base : before, after);
+    logChanged = true;
+    if (idx >= 0) {
+      if (changes.length === 0) entries.splice(idx, 1);
+      else entries[idx] = { ...entries[idx], at: now, dayTitle: after.title, changes, summary: summarizeChanges(changes) };
+    } else if (changes.length) {
+      entries.push(mkEntry({ kind: "edicao", dayId: d.id, dayTitle: after.title, changes, summary: summarizeChanges(changes), base: before }));
+    }
+    return { ...d, updatedAt: now };
+  });
+  if (added.length) {
+    const total = added.reduce((s, d) => s + (d.exercises || []).length, 0);
+    const word = (n, one, many) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+    entries.push(mkEntry({
+      kind: kind === "importacao" ? "importacao" : "edicao",
+      dayId: added.length === 1 ? added[0].id : "",
+      dayTitle: added.length === 1 ? String(added[0].title || "").trim() : "",
+      changes: added.map((d) => ({ t: "dia", name: String(d.title || "Dia").trim(), n: (d.exercises || []).length })),
+      summary: added.length === 1
+        ? `Dia novo: ${String(added[0].title || "Dia").trim()} (${word(total, "exercício", "exercícios")})`
+        : `${added.length} dias novos (${word(total, "exercício", "exercícios")})`,
+    }));
+    logChanged = true;
+  }
+  const removed = (prevDays || []).filter((d) => !nextIds.has(d.id));
+  if (removed.length) {
+    entries.push(mkEntry({
+      kind: "edicao",
+      dayId: removed.length === 1 ? removed[0].id : "",
+      dayTitle: removed.length === 1 ? String(removed[0].title || "").trim() : "",
+      changes: removed.map((d) => ({ t: "diaRem", name: String(d.title || "Dia").trim() })),
+      summary: removed.length === 1 ? `Dia removido: ${String(removed[0].title || "Dia").trim()}` : `${removed.length} dias removidos`,
+    }));
+    logChanged = true;
+  }
+  if (entries.length > PLAN_LOG_MAX) { entries = entries.slice(-PLAN_LOG_MAX); logChanged = true; }
+  return { days, log: entries, logChanged };
+}
+
+function trackPlanEdit(client, nextDays, opts) {
+  const parent = clients.find((c) => c.id === client.id);
+  const live = parent || client;
+  const prevDays = client.__planId ? client.days || [] : (latestClient(client).days || client.days || []);
+  const weekKey = client.__planId ? (ui.planWeekKey || ((live.weekPlans || []).find((p) => p.id === client.__planId) || {}).weekKey || "") : "";
+  return applyPlanEdit(prevDays, nextDays, live.planLog || [], { ...opts, weekKey });
+}
+
+// entrada avulsa: "revisei e está tudo certo" ou "semana copiada"
+function planLogWithEntry(log, entry, now = Date.now()) {
+  const dateKey = localDateKey(new Date(now));
+  const clean = (log || []).map((e) => {
+    if (e.base && e.dateKey !== dateKey) { const { base, ...rest } = e; return rest; }
+    return e;
+  });
+  return [...clean, { id: uid(), at: now, dateKey, note: "", ...entry }].slice(-PLAN_LOG_MAX);
+}
+
+// a última vez que o treinador mexeu no plano ou o revisou (ms), ou 0
+function lastPlanUpdateAt(client) {
+  let last = 0;
+  for (const e of client.planLog || []) if (e.at > last) last = e.at;
+  for (const d of client.days || []) if (d.updatedAt > last) last = d.updatedAt;
+  return last;
+}
+
+function planAgoLabel(ms, now = Date.now()) {
+  if (!ms) return "sem registro ainda";
+  const days = Math.max(0, Math.floor((now - ms) / 86400000));
+  if (days === 0) return "hoje";
+  return days === 1 ? "há 1 dia" : `há ${days} dias`;
+}
+
+function planAgoClass(ms, now = Date.now()) {
+  if (!ms) return "pl-none";
+  const days = Math.floor((now - ms) / 86400000);
+  return days <= 14 ? "pl-ok" : days <= 28 ? "pl-warn" : "pl-late";
+}
+
+// o aluno já fez esse dia DEPOIS da última atualização do treinador?
+function dayExecutedSince(client, day) {
+  if (!day.updatedAt) return false;
+  const upKey = localDateKey(new Date(day.updatedAt));
+  for (const h of client.history || []) {
+    if (h.dayId !== day.id || (!h.repsDone && !h.load)) continue;
+    if (h.at ? h.at > day.updatedAt : (h.dateKey || "") > upKey) return true;
+  }
+  return false;
+}
+
+// um círculo por dia de treino do aluno (só os dias em que ele treina)
+function planDayCircles(client) {
+  const days = client.days || [];
+  const idx = days.map((d) => weekdayIndexOfTitle(d.title));
+  const named = days.length > 0 && idx.every((i) => i >= 0);
+  const items = days.map((d, i) => ({ d, wd: idx[i], label: named ? WEEKDAY_LETTER[idx[i]] : String(i + 1) }));
+  if (named) items.sort((a, b) => a.wd - b.wd);
+  const activeKey = client.activeWeekKey || "";
+  const future = (client.weekPlans || []).filter((p) => !activeKey || p.weekKey > activeKey);
+  return items.map(({ d, wd, label }) => {
+    let filled = !!d.updatedAt && !dayExecutedSince(client, d);
+    // semana futura já planejada para esse dia: vale mesmo que a semana ainda não tenha chegado
+    if (!filled) {
+      const tNorm = String(d.title || "").trim().toLowerCase();
+      for (const p of future) {
+        const m = (p.days || []).find((pd) => (named ? weekdayIndexOfTitle(pd.title) === wd : String(pd.title || "").trim().toLowerCase() === tNorm));
+        if (m && m.updatedAt) { filled = true; break; }
+      }
+    }
+    return { label, title: String(d.title || "").trim(), filled };
+  });
+}
+
+function planCirclesHTML(circles) {
+  if (!circles.length) return "";
+  const names = circles.filter((c) => c.filled).map((c) => c.title || c.label);
+  const aria = names.length ? `Dias atualizados: ${names.join(", ")}.` : "Nenhum dia atualizado.";
+  return `<span class="pl-circles" role="img" aria-label="${attr(aria)}">${circles
+    .map((c) => `<span class="pl-c ${c.filled ? "on" : ""}" title="${attr(c.title)}">${escapeHTML(c.label)}</span>`)
+    .join("")}</span>`;
 }
 
 // ---------- render ----------
@@ -1007,8 +1236,20 @@ function topbarHTML(name, extraBadge) {
 
 function trainerHTML() {
   if (ui.themeOpen) return themeHTML();
+  histEnsureState();
 
   const selected = clients.find((c) => c.id === ui.selectedId) || null;
+  const sortedClients = [...clients];
+  if (ui.clientSort === "atraso") {
+    // quem está há mais tempo sem atualização primeiro; sem registro por último
+    sortedClients.sort((a, b) => {
+      const la = lastPlanUpdateAt(a), lb = lastPlanUpdateAt(b);
+      if (!la !== !lb) return la ? -1 : 1;
+      return la - lb || String(a.name).localeCompare(String(b.name), "pt-BR");
+    });
+  } else {
+    sortedClients.sort((a, b) => String(a.name).localeCompare(String(b.name), "pt-BR"));
+  }
   return `
     ${topbarHTML("Personal", "modo treinador")}
     <div class="layout">
@@ -1028,11 +1269,21 @@ function trainerHTML() {
           </div>
         </div>
         <div id="nc-error" class="error" style="font-size:12px;"></div>
+        ${
+          clients.length > 1
+            ? `<div class="pl-sort">
+                <button type="button" data-clientsort="az" aria-pressed="${ui.clientSort !== "atraso"}">A–Z</button>
+                <button type="button" data-clientsort="atraso" aria-pressed="${ui.clientSort === "atraso"}">Mais tempo sem atualizar</button>
+              </div>`
+            : ""
+        }
         <div style="display:flex;flex-direction:column;gap:2px;max-height:420px;overflow:auto;">
           ${clients.length === 0 ? `<p class="muted-note">Nenhum aluno ainda.</p>` : ""}
-          ${clients
+          ${sortedClients
             .map((c) => {
               const isSelected = c.id === ui.selectedId;
+              const lastAt = lastPlanUpdateAt(c);
+              const circles = planDayCircles(c);
               return `
             <div class="client-row ${isSelected ? "active" : ""}" data-id="${c.id}">
               <div style="display:flex;align-items:center;gap:6px;">
@@ -1040,6 +1291,8 @@ function trainerHTML() {
                 <button class="copy-btn" data-copy="${c.id}">copiar login</button>
               </div>
               <span class="ce">${escapeHTML(c.email)}</span>
+              <span class="ce pl-line">Plano: <b class="${planAgoClass(lastAt)}">${planAgoLabel(lastAt)}</b>${planCirclesHTML(circles)}</span>
+              ${circles.length ? `<span class="ce">${circles.filter((x) => x.filled).length} de ${circles.length} ${circles.length === 1 ? "dia atualizado" : "dias atualizados"}</span>` : ""}
               <span class="ce" style="display:flex;align-items:center;gap:3px;"><i class="ti ti-clock" style="font-size:10px;"></i> ${timeAgo(c.lastSeen)}</span>
               ${
                 isSelected
@@ -1239,6 +1492,16 @@ function wireTrainer() {
       if (e.target.closest(".copy-btn")) return;
       ui.selectedId = row.dataset.id;
       ui.activeDayId = null;
+      histEnsureState();
+      ui.histOpen = false;
+      ui.histDetail = null;
+      render();
+    };
+  });
+
+  document.querySelectorAll("[data-clientsort]").forEach((btn) => {
+    btn.onclick = () => {
+      ui.clientSort = btn.dataset.clientsort;
       render();
     };
   });
@@ -1533,6 +1796,8 @@ function clientMuscleVolume(client) {
 }
 
 function clientAreaHTML(client, editable) {
+  histEnsureState();
+  if (ui.histOpen && editable && !client.__planId) return historyHTML(client);
   if (ui.progOpen) return progressionHTML(client, editable);
   if (ui.calendarOpen) return calendarHTML(client, editable);
   if (ui.planWeekKey) return planEditHTML(client, editable);
@@ -1563,6 +1828,7 @@ function clientAreaHTMLInner(client, editable) {
             </div>`
           : ""
       }
+      ${editable && !client.__planId ? historyCardHTML(client) : ""}
       ${
         editable && !client.__planId
           ? `<button class="dashed-btn" id="toggle-more-actions" style="margin-bottom:8px;color:var(--muted);">
@@ -1925,8 +2191,14 @@ function setRowHTML(exId, s, i, editable, refReps = "", total = 1, refLoad = "")
 
 function wireClientArea(client, editable) {
   if (!client) return;
+  histEnsureState();
 
   if (editable) migrateLegacyPhotosOnce(client);
+
+  if (ui.histOpen && editable && !client.__planId) {
+    wireHistory(client);
+    return;
+  }
 
   if (ui.progOpen) {
     wireProgression(client);
@@ -1973,6 +2245,15 @@ function wireClientAreaInner(client, editable) {
     backHomeBtn.onclick = () => {
       ui.studentEnteredTreinos = false;
       ui.activeDayId = null;
+      render();
+    };
+  }
+
+  const openHistBtn = document.getElementById("open-history");
+  if (openHistBtn) {
+    openHistBtn.onclick = () => {
+      ui.histOpen = true;
+      ui.histDetail = null;
       render();
     };
   }
@@ -2634,6 +2915,7 @@ function applySetFieldChange(client, dayId, exId, setId, field, value) {
         repsGoal: set?.repsGoal || "",
         repsDone: set?.repsDone || "",
         load: set?.load || "",
+        at: Date.now(), // hora exata: o histórico do plano usa para saber se o aluno treinou depois da atualização
       },
     ];
   }
@@ -3065,7 +3347,7 @@ function wireImportModal(client) {
         return;
       }
       const nextDays = [...(client.days || []), ...parsedDays];
-      updateDays(client, nextDays);
+      updateDays(client, nextDays, { kind: "importacao" });
       closeImportModal();
     };
   }
@@ -3227,7 +3509,7 @@ function imgDoImport() {
     return;
   }
   const latest = latestClient(st.client);
-  updateDays(latest, [...(latest.days || []), ...newDays]);
+  updateDays(latest, [...(latest.days || []), ...newDays], { kind: "importacao" });
   st.created = newDays.map((d) => d.id);
   st.createdInfo = newDays.map((d) => ({ title: d.title, n: d.exercises.length }));
   st.error = "";
@@ -4131,7 +4413,13 @@ function wireCalendar(client, editable) {
         planDays = await clonePhotosForNewIds(client.id, planDays, photoPairs);
         plan = { id: uid(), weekKey: wk, days: planDays };
         const nextPlans = [...plans, plan];
-        await saveClient(client.id, { weekPlans: nextPlans, activeWeekKey: activeKey });
+        const copyLog = planLogWithEntry(client.planLog, {
+          kind: "copia",
+          weekKey: wk,
+          summary: `Semana de ${weekLabel(wk)} criada a partir da semana atual (${planDays.length} ${planDays.length === 1 ? "dia" : "dias"})`,
+          changes: [],
+        });
+        await saveClient(client.id, { weekPlans: nextPlans, activeWeekKey: activeKey, planLog: copyLog });
       }
       if (!plan) return; // aluno tentando abrir semana ainda sem plano
       ui.calendarOpen = false;
@@ -4310,6 +4598,172 @@ function undoSwap(client, dayId, exId, notify) {
   const patch = { days };
   if (notify) patch.feedback = [...(c.feedback || []), swapFeedback(c, `Desfiz a troca e voltei para ${name}.`)];
   saveClient(c.id, patch);
+}
+
+// ---------- histórico do plano: telas (só treinador) ----------
+
+// `ui` é recriado no login: os campos desta tela precisam ser iniciados aqui,
+// pela própria tela, e não só na declaração inicial de `ui`.
+function histEnsureState() {
+  if (ui.histOpen === undefined) ui.histOpen = false;
+  if (ui.histFilter === undefined) ui.histFilter = "todos";
+  if (ui.histDetail === undefined) ui.histDetail = null;
+  if (ui.clientSort === undefined) ui.clientSort = "az";
+}
+
+const HIST_WEEKDAYS = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+
+function histWhen(at) {
+  const d = new Date(at);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${HIST_WEEKDAYS[d.getDay()]}, ${dd}/${mm} · ${hh}:${mi}`;
+}
+
+function histEntryTitle(e) {
+  const base = PLAN_LOG_KINDS[e.kind] || "Edição";
+  return e.weekKey ? `${base} · semana de ${weekLabel(e.weekKey)}` : base;
+}
+
+const HIST_ICONS = {
+  edicao: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/>',
+  importacao: '<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M4 17l5-5 4 4 3-3 4 4"/>',
+  copia: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a1 1 0 011-1h9"/>',
+  revisao: '<path d="M5 12l5 5 9-10"/>',
+};
+
+function histIcon(kind, size = 16) {
+  return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${HIST_ICONS[kind] || HIST_ICONS.edicao}</svg>`;
+}
+
+// cartão que aparece no perfil do aluno (treinador)
+function historyCardHTML(client) {
+  const log = client.planLog || [];
+  const last = log[log.length - 1];
+  const at = lastPlanUpdateAt(client);
+  return `
+    <button type="button" class="hist-card" id="open-history">
+      <span class="hist-card-ic"><i class="ti ti-history"></i></span>
+      <span class="hist-card-tx">
+        <b>Histórico do plano</b>
+        <span>Última atualização: <span class="${planAgoClass(at)}">${at ? `${planAgoLabel(at)} (${histWhen(at).split(" · ")[0]})` : "sem registro ainda"}</span></span>
+        ${last && last.summary ? `<span class="hist-card-sub">${escapeHTML(last.summary)}${last.dayTitle ? ` · ${escapeHTML(last.dayTitle)}` : ""}</span>` : ""}
+      </span>
+      <i class="ti ti-chevron-right" style="color:var(--muted);"></i>
+    </button>`;
+}
+
+function historyHTML(client) {
+  histEnsureState();
+  const log = client.planLog || [];
+  if (ui.histDetail) {
+    const entry = log.find((e) => e.id === ui.histDetail);
+    if (entry) return historyDetailHTML(client, entry);
+    ui.histDetail = null;
+  }
+  const filter = ui.histFilter;
+  const shown = [...log]
+    .reverse()
+    .filter((e) => filter === "todos" || (filter === "revisoes" ? e.kind === "revisao" : e.kind !== "revisao"));
+  const at = lastPlanUpdateAt(client);
+  const recent = log.filter((e) => e.at > Date.now() - 90 * 86400000).length;
+  const chip = (id, label) => `<button type="button" class="hist-chip" data-histfilter="${id}" aria-pressed="${filter === id}">${label}</button>`;
+  return `
+    <div class="day-head">
+      <button class="back" id="hist-back"><i class="ti ti-chevron-left"></i> Aluno</button>
+      <div class="display day-title" style="font-size:18px;">Histórico do plano</div>
+    </div>
+    <div class="muted-note" style="margin:-6px 0 10px;">${escapeHTML(client.name)}</div>
+    <div class="hist-stats">
+      <div><span>Última atualização</span><b class="${planAgoClass(at)}">${planAgoLabel(at)}</b></div>
+      <div><span>Nos últimos 90 dias</span><b>${recent} ${recent === 1 ? "registro" : "registros"}</b></div>
+    </div>
+    <div class="hist-chips">${chip("todos", "Todos")}${chip("edicoes", "Edições")}${chip("revisoes", "Revisões")}</div>
+    ${
+      shown.length === 0
+        ? `<p class="muted-note" style="margin:14px 0;">${log.length === 0 ? "Ainda não há registros. A partir de agora, cada vez que você salvar uma mudança no plano deste aluno, ela aparece aqui." : "Nada neste filtro."}</p>`
+        : `<div class="hist-timeline">${shown
+            .map((e, i) => {
+              const hasDetail = (e.changes || []).length > 0;
+              return `
+              <div class="hist-item">
+                <div class="hist-rail"><span class="hist-dot k-${e.kind}">${histIcon(e.kind)}</span>${i < shown.length - 1 ? `<span class="hist-line"></span>` : ""}</div>
+                <div class="hist-body">
+                  <div class="hist-row"><b>${escapeHTML(histEntryTitle(e))}</b><span>${histWhen(e.at)}</span></div>
+                  ${e.summary ? `<div class="hist-sum">${e.dayTitle ? `${escapeHTML(e.dayTitle)}: ` : ""}${escapeHTML(e.summary)}</div>` : ""}
+                  ${e.note ? `<div class="hist-note">Nota: ${escapeHTML(e.note)}</div>` : ""}
+                  <button type="button" class="hist-more" data-histopen="${e.id}">${hasDetail ? "Ver o que mudou" : e.note ? "Editar nota" : "Adicionar nota"} <i class="ti ti-chevron-right"></i></button>
+                </div>
+              </div>`;
+            })
+            .join("")}</div>`
+    }
+    <button type="button" class="cta hist-review" id="hist-review"><i class="ti ti-check"></i> Registrar revisão</button>
+  `;
+}
+
+function histChangeHTML(c) {
+  const arrow = (f) => `<div class="hist-diff"><span class="hist-f">${escapeHTML(f.f)}:</span> ${
+    f.from !== undefined ? `<s>${escapeHTML(f.from || "vazio")}</s> → <b>${escapeHTML(f.to || "vazio")}</b>` : f.f === "carga" ? "carga ajustada" : "outros detalhes ajustados"
+  }</div>`;
+  if (c.t === "alt") return `<div class="hist-chg"><span class="hist-tag alt">ALTERADO</span><b>${escapeHTML(c.name)}</b>${(c.d || []).map(arrow).join("")}</div>`;
+  if (c.t === "novo") return `<div class="hist-chg"><span class="hist-tag novo">NOVO</span><b>${escapeHTML(c.name)}</b>${c.to ? `<div class="hist-diff">${escapeHTML(c.to)}</div>` : ""}</div>`;
+  if (c.t === "rem") return `<div class="hist-chg"><span class="hist-tag rem">REMOVIDO</span><b>${escapeHTML(c.name)}</b></div>`;
+  if (c.t === "ordem") return `<div class="hist-chg"><b>Ordem dos exercícios alterada</b></div>`;
+  if (c.t === "titulo") return `<div class="hist-chg"><span class="hist-tag alt">TÍTULO</span><s>${escapeHTML(c.from || "vazio")}</s> → <b>${escapeHTML(c.to || "vazio")}</b></div>`;
+  if (c.t === "dia") return `<div class="hist-chg"><span class="hist-tag novo">DIA NOVO</span><b>${escapeHTML(c.name)}</b><div class="hist-diff">${c.n} ${c.n === 1 ? "exercício" : "exercícios"}</div></div>`;
+  if (c.t === "diaRem") return `<div class="hist-chg"><span class="hist-tag rem">DIA REMOVIDO</span><b>${escapeHTML(c.name)}</b></div>`;
+  return "";
+}
+
+function historyDetailHTML(client, e) {
+  return `
+    <div class="day-head">
+      <button class="back" id="hist-back"><i class="ti ti-chevron-left"></i> Histórico</button>
+      <div class="display day-title" style="font-size:18px;">${escapeHTML(histEntryTitle(e))}</div>
+    </div>
+    <div class="muted-note" style="margin:-6px 0 12px;">${escapeHTML(client.name)} · ${histWhen(e.at)}${e.dayTitle ? ` · ${escapeHTML(e.dayTitle)}` : ""}</div>
+    ${(e.changes || []).length ? `<div class="hist-chgs">${e.changes.map(histChangeHTML).join("")}</div>` : e.summary ? `<p class="muted-note">${escapeHTML(e.summary)}</p>` : ""}
+    <label for="hist-note-input" style="font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.06em;display:block;margin-top:14px;">NOTA SUA (OPCIONAL)</label>
+    <textarea id="hist-note-input" rows="3" maxlength="400" style="width:100%;background:var(--panelAlt);border:1px solid var(--line);border-radius:10px;padding:10px;color:var(--chalk);resize:none;margin:6px 0 8px;">${escapeHTML(e.note || "")}</textarea>
+    <button type="button" class="dashed-btn" id="hist-note-save" data-entry="${e.id}" style="width:100%;justify-content:center;min-height:44px;">Salvar nota</button>
+    <p class="muted-note" style="font-size:12px;margin-top:12px;">Registrado automaticamente quando você salvou o plano. Este histórico só aparece para você: o aluno não vê.</p>
+  `;
+}
+
+function wireHistory(client) {
+  const back = el("hist-back");
+  if (back) back.onclick = () => {
+    if (ui.histDetail) ui.histDetail = null;
+    else ui.histOpen = false;
+    render();
+  };
+  document.querySelectorAll("[data-histfilter]").forEach((b) => {
+    b.onclick = () => { ui.histFilter = b.dataset.histfilter; render(); };
+  });
+  document.querySelectorAll("[data-histopen]").forEach((b) => {
+    b.onclick = () => { ui.histDetail = b.dataset.histopen; render(); };
+  });
+  const review = el("hist-review");
+  if (review) review.onclick = () => {
+    const note = prompt("Nota da revisão (opcional). Pode deixar em branco:");
+    if (note === null) return; // cancelou
+    const latest = latestClient(client);
+    const entry = { kind: "revisao", summary: "Plano conferido, sem alterações", changes: [], note: String(note).trim().slice(0, 400) };
+    saveClient(client.id, { planLog: planLogWithEntry(latest.planLog, entry) });
+  };
+  const save = el("hist-note-save");
+  if (save) save.onclick = () => {
+    const input = el("hist-note-input");
+    const latest = latestClient(client);
+    const note = String((input && input.value) || "").trim().slice(0, 400);
+    const next = (latest.planLog || []).map((e) => (e.id === save.dataset.entry ? { ...e, note } : e));
+    ui.histDetail = null;
+    saveClient(client.id, { planLog: next });
+    render();
+  };
 }
 
 // ---------- feedbacks / observações ----------
