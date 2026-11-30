@@ -1879,11 +1879,10 @@ function clientAreaHTMLInner(client, editable) {
         ${(client.days || [])
           .map((d, dayIdx, dayArr) => {
             const vol = dayVolume(d, !editable);
-            const lastSession = [...(client.workoutSessions || [])].filter((s) => s.dayId === d.id).sort((a, b) => b.endedAt - a.endedAt)[0];
             const sessionLine = isTimerRunning(d)
               ? `<div class="count" style="color:var(--red);display:flex;align-items:center;gap:3px;"><i class="ti ti-player-play" style="font-size:10px;"></i> em andamento</div>`
-              : lastSession && lastSession.dateKey === todayKey()
-              ? `<div class="count" style="color:var(--steel);display:flex;align-items:center;gap:3px;"><i class="ti ti-clock" style="font-size:10px;"></i> ${lastSession.durationMin}min hoje</div>`
+              : daySessionLabel(client, d.id)
+              ? `<div class="count" style="color:var(--steel);display:flex;align-items:center;gap:3px;"><i class="ti ti-clock" style="font-size:10px;"></i> ${daySessionLabel(client, d.id)}</div>`
               : "";
             return `
           <div class="sq" data-open="${d.id}" ${editable ? 'draggable="true"' : ""}>
@@ -2854,6 +2853,27 @@ function localDateKey(d) {
 
 function todayKey() {
   return localDateKey(new Date());
+}
+
+// Tempo de treino registrado pelo cronômetro, mostrado no cartão do dia durante a SEMANA inteira
+// (não só no dia). Soma as sessões daquele treino na semana atual; a data é a da última.
+// Ex.: "57min · hoje", "57min · seg 30/11", "1h12 · ter 01/12" (2 sessões somadas).
+function daySessionLabel(client, dayId) {
+  const wk = weekKeyOf(todayKey());
+  const list = (client.workoutSessions || [])
+    .filter((x) => x.dayId === dayId && (x.weekKey || weekKeyOf(x.dateKey || wk)) === wk)
+    .sort((a, b) => a.endedAt - b.endedAt);
+  if (!list.length) return "";
+  const total = list.reduce((acc, x) => acc + (Number(x.durationMin) || 0), 0);
+  const last = list[list.length - 1];
+  const lastKey = last.dateKey || localDateKey(new Date(last.endedAt));
+  const dur = total >= 60 ? `${Math.floor(total / 60)}h${String(total % 60).padStart(2, "0")}` : `${total}min`;
+  let when = "hoje";
+  if (lastKey !== todayKey()) {
+    const [y, m, d] = lastKey.split("-").map(Number);
+    when = `${HIST_WEEKDAYS[new Date(y, m - 1, d).getDay()]} ${String(d).padStart(2, "0")}/${String(m).padStart(2, "0")}`;
+  }
+  return `${dur} · ${when}`;
 }
 
 function weekKeyOf(dateKey) {
