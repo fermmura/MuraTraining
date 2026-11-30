@@ -832,7 +832,8 @@ function exSnap(ex) {
     name: String(ex.name || "").trim(),
     spec,
     notes: String(ex.notes || "").trim(),
-    loads: sets.map((s, i) => (s.loadSetByTrainer ? `${i}:${s.load || ""}` : "")).filter(Boolean).join("|"),
+    // só a carga que o TREINADOR prescreveu (a do aluno muda toda hora e não é "atualização")
+    loads: sets.map((s, i) => (s.loadSetByTrainer ? `${i}:${s.load || ""}` : s.tload !== undefined ? `${i}:${s.tload}` : "")).filter(Boolean).join("|"),
     extra: JSON.stringify([ex.muscle || "", ex.synergist || "", ex.videoUrl || "", !!(ex.photoUrl || ex.hasPhoto)]),
   };
 }
@@ -946,6 +947,12 @@ function trackPlanEdit(client, nextDays, opts) {
   return applyPlanEdit(prevDays, nextDays, live.planLog || [], { ...opts, weekKey });
 }
 
+// "Registrar revisão": o treinador conferiu o plano inteiro. Todos os dias contam como
+// atualizados (círculos cheios até o aluno treinar de novo).
+function stampAllDays(days, now) {
+  return (days || []).map((d) => ({ ...d, updatedAt: now }));
+}
+
 // entrada avulsa: "revisei e está tudo certo" ou "semana copiada"
 function planLogWithEntry(log, entry, now = Date.now()) {
   const dateKey = localDateKey(new Date(now));
@@ -982,7 +989,7 @@ function dayExecutedSince(client, day) {
   if (!day.updatedAt) return false;
   const upKey = localDateKey(new Date(day.updatedAt));
   for (const h of client.history || []) {
-    if (h.dayId !== day.id || (!h.repsDone && !h.load)) continue;
+    if (h.tr || h.dayId !== day.id || (!h.repsDone && !h.load)) continue; // `tr`: digitado pelo treinador, não é treino do aluno
     if (h.at ? h.at > day.updatedAt : (h.dateKey || "") > upKey) return true;
   }
   return false;
@@ -2877,7 +2884,10 @@ function lastDoneRef(client, exName, setIndex) {
 // aplica a mudança de um campo (reps/kg/etc.) numa série e, se for reps/kg,
 // já grava uma entrada no histórico (substituindo qualquer entrada da mesma
 // série feita no mesmo dia, pra não acumular lixo com múltiplas edições)
-function applySetFieldChange(client, dayId, exId, setId, field, value) {
+// `byTrainer`: quem digitou foi o treinador. Então (1) a carga digitada vira prescrição
+// (`tload`, que o histórico do plano compara) e (2) o registro no histórico de treino
+// leva `tr: true`, para NÃO contar como "o aluno treinou" nos círculos dos dias.
+function applySetFieldChange(client, dayId, exId, setId, field, value, byTrainer) {
   let dayTitle = "", exName = "", setIndex = 0;
   const days = (client.days || []).map((d) => {
     if (d.id !== dayId) return d;
@@ -2892,7 +2902,7 @@ function applySetFieldChange(client, dayId, exId, setId, field, value) {
           sets: (ex.sets || []).map((s, i) => {
             if (s.id !== setId) return s;
             setIndex = i;
-            return { ...s, [field]: value };
+            return byTrainer && field === "load" ? { ...s, [field]: value, tload: value } : { ...s, [field]: value };
           }),
         };
       }),
@@ -2916,6 +2926,7 @@ function applySetFieldChange(client, dayId, exId, setId, field, value) {
         repsDone: set?.repsDone || "",
         load: set?.load || "",
         at: Date.now(), // hora exata: o histórico do plano usa para saber se o aluno treinou depois da atualização
+        ...(byTrainer ? { tr: true } : {}),
       },
     ];
   }
@@ -2951,8 +2962,12 @@ function saveSetField(client, dayId, exId, setId, field, value) {
     updateDays(client, days);
     return;
   }
-  const { days, history } = applySetFieldChange(client, dayId, exId, setId, field, value);
-  saveClient(client.id, { days, history });
+  const { days, history } = applySetFieldChange(client, dayId, exId, setId, field, value, isTrainer);
+  // meta de repetições e carga digitadas pelo TREINADOR são atualização do plano
+  // (aqui o dia não passa por updateDays, então o histórico precisa ser alimentado aqui)
+  const track = isTrainer && (field === "repsGoal" || field === "load") ? trackPlanEdit(client, days, null) : null;
+  if (track && track.logChanged) saveClient(client.id, { days: track.days, history, planLog: track.log });
+  else saveClient(client.id, { days: track ? track.days : days, history });
 }
 
 
@@ -4751,8 +4766,10 @@ function wireHistory(client) {
     const note = prompt("Nota da revisão (opcional). Pode deixar em branco:");
     if (note === null) return; // cancelou
     const latest = latestClient(client);
-    const entry = { kind: "revisao", summary: "Plano conferido, sem alterações", changes: [], note: String(note).trim().slice(0, 400) };
-    saveClient(client.id, { planLog: planLogWithEntry(latest.planLog, entry) });
+    const now = Date.now();
+    const total = (latest.days || []).length;
+    const entry = { kind: "revisao", summary: `Plano conferido, sem alterações${total ? ` (${total} ${total === 1 ? "dia" : "dias"})` : ""}`, changes: [], note: String(note).trim().slice(0, 400) };
+    saveClient(client.id, { planLog: planLogWithEntry(latest.planLog, entry, now), days: stampAllDays(latest.days, now) });
   };
   const save = el("hist-note-save");
   if (save) save.onclick = () => {
