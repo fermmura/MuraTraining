@@ -961,9 +961,11 @@ function stampAllDays(days, now, client) {
 }
 
 // o aluno treinou esse dia (de verdade, não digitado pelo treinador) na semana `weekKey`?
+// Só conta repetição feita: carga digitada pelo treinador antes de existir a marca `tr` ficou no
+// histórico sem repsDone e não é treino do aluno.
 function dayExecutedInWeek(client, day, weekKey) {
   for (const h of client.history || []) {
-    if (h.tr || h.dayId !== day.id || (!h.repsDone && !h.load)) continue;
+    if (h.tr || h.dayId !== day.id || !h.repsDone) continue;
     if ((h.weekKey || weekKeyOf(h.dateKey || weekKey)) === weekKey) return true;
   }
   return false;
