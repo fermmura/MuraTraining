@@ -61,7 +61,7 @@ let clients = []; // só preenchido para o treinador
 let myClient = null; // só preenchido para o aluno
 let unsubscribe = null;
 
-let ui = { view: "loading", selectedId: null, activeDayId: null, progOpen: false, progMode: "evolucao", progKey: null, progPeriod: "tudo", progGroup: "todos", progQ: "", progListOpen: false, progSel: null, progMenu: null, studentEnteredTreinos: false, calendarOpen: false, planWeekKey: null, planSaveState: "idle", planSavedAt: null, themeOpen: false, cardioOpen: false, feedbackOpen: false, muscleOpen: false, pastWeekKey: null };
+let ui = { view: "loading", selectedId: null, activeDayId: null, progOpen: false, progMode: "evolucao", progKey: null, progPeriod: "tudo", progGroup: "todos", progQ: "", progListOpen: false, progSel: null, progMenu: null, studentEnteredTreinos: false, calendarOpen: false, planWeekKey: null, planSaveState: "idle", planSavedAt: null, themeOpen: false, cardioOpen: false, feedbackOpen: false, muscleOpen: false, pastWeekKey: null, profileOpen: false, dayFromHome: false };
 let draggedDayId = null;
 let pendingPlanEdit = null; // rascunho do plano de semana futura em edição { clientId, planId, days }
 let renderQueuedFromSync = false; // redesenho adiado porque havia um campo em uso
@@ -394,12 +394,15 @@ function hasAnyRepsDone(days) {
   return (days || []).some((d) => (d.exercises || []).some((ex) => (ex.sets || []).some((s) => s.repsDone)));
 }
 
-// Marcas que só valem na semana em que foram feitas: o aluno ligou o treino
-// curto (`day.shortOn`) ou reativou um exercício (`ex.shortKeep`). Guardam a
-// semana em que foram marcadas, então a virada só apaga as de semanas
-// anteriores — uma marca feita já na semana nova (virada que chegou atrasada)
-// fica como está. Pra apagar tudo (cópia pra semana seguinte ou outro aluno),
-// passe `SEMPRE`.
+// Marcas que só valem na semana em que foram feitas. Hoje só resta a troca de
+// exercício antiga (`ex.swap`), que guarda a semana em que foi feita: a virada só
+// desfaz as de semanas anteriores. Pra desfazer tudo (cópia pra semana seguinte
+// ou outro aluno), passe `SEMPRE`.
+//
+// O treino curto ("Estou com pouco tempo") foi REMOVIDO em 30/11/2026. Quem ainda
+// tem `day.shortOn` / `ex.shortKeep` gravados (e `ex.priority`, a estrela do
+// treinador) não é afetado: esses campos nunca mais são lidos, e os dois
+// primeiros são apagados aqui na próxima virada ou cópia.
 const SEMPRE = "9999-12-31";
 const flagIsStale = (v, newWeekKey) => typeof v !== "string" || v < newWeekKey;
 
@@ -408,19 +411,18 @@ function resetWeekFlags(days, newWeekKey) {
     const { shortOn, ...dayRest } = d;
     return {
       ...dayRest,
-      ...(shortOn && !flagIsStale(shortOn, newWeekKey) ? { shortOn } : {}),
       exercises: (d.exercises || []).map((original) => {
         // troca de exercício feita em semana anterior: volta ao original
         const ex = original.swap && flagIsStale(original.swap.week, newWeekKey) ? restoreSwap(original) : original;
         const { shortKeep, ...rest } = ex;
-        return shortKeep && !flagIsStale(shortKeep, newWeekKey) ? { ...rest, shortKeep } : rest;
+        return rest;
       }),
     };
   });
 }
 
 function hasWeekFlags(days) {
-  return (days || []).some((d) => d.shortOn || (d.exercises || []).some((ex) => ex.shortKeep || ex.swap));
+  return (days || []).some((d) => (d.exercises || []).some((ex) => ex.swap));
 }
 
 // ---------- troca de exercício (RECURSO REMOVIDO em 27/11/2026) ----------
@@ -1177,21 +1179,16 @@ function render() {
   // e um cache que sobrevivesse ao redesenho mostraria o número velho
   lastDoneIndexCache = { key: "", map: new Map() };
   appEl.innerHTML = "";
+  document.body.classList.remove("has-nav");
   if (ui.view === "loading") { appEl.innerHTML = loadingHTML(); return; }
   if (ui.view === "gate") { appEl.innerHTML = gateHTML(); wireGate(); return; }
   if (ui.view === "trainer") { appEl.innerHTML = trainerHTML(); wireTrainer(); return; }
   if (ui.view === "student") {
     appEl.innerHTML = studentHTML();
-    el("btn-logout").onclick = doLogout;
+    document.body.classList.toggle("has-nav", !!myClient);
+    wireStudentChrome();
     if (myClient && !ui.studentEnteredTreinos && !ui.cardioOpen && !ui.progOpen && !ui.feedbackOpen) {
-      const enterBtn = el("enter-treinos");
-      if (enterBtn) enterBtn.onclick = () => { ui.studentEnteredTreinos = true; render(); };
-      const cardioBtn = el("enter-cardio");
-      if (cardioBtn) cardioBtn.onclick = () => { ui.cardioOpen = true; render(); };
-      const evolBtn = el("enter-evolucao");
-      if (evolBtn) evolBtn.onclick = () => { ui.progOpen = true; render(); };
-      const feedbackBtn = el("enter-feedback");
-      if (feedbackBtn) feedbackBtn.onclick = () => { markFeedbackReadFor(myClient, "aluno"); ui.feedbackOpen = true; render(); };
+      wireStudentHome();
     } else {
       wireClientArea(myClient, false);
     }
@@ -1618,48 +1615,396 @@ function wireTrainer() {
 
 // ---------------- ALUNO ----------------
 
-function studentHTML() {
-  if (myClient && !ui.studentEnteredTreinos && !ui.cardioOpen && !ui.progOpen && !ui.feedbackOpen) {
-    return `
-      ${topbarHTML(myClient.name, "modo aluno")}
-      <div class="main solo home-screen">
-        <div class="home-greet">
-          <div class="display" style="font-size:22px;">Olá, "${escapeHTML(myClient.name.split(" ")[0])}"</div>
-          <div class="muted-note">como você está hoje?</div>
-        </div>
+const PT_WEEKDAY = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"];
+const PT_WEEKDAY_SHORT = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
 
-        <button id="enter-treinos" class="home-btn home-btn-lg home-glow-red">
-          <i class="ti ti-barbell"></i>
-          <span class="display">Musculação</span>
-        </button>
+// segunda = 0 … domingo = 6 (mesma ordem de WEEKDAY_ORDER)
+function todayWeekdayIndex() {
+  const g = new Date(todayKey() + "T00:00:00").getDay();
+  return g === 0 ? 6 : g - 1;
+}
 
-        <div class="home-row">
-          <button id="enter-cardio" class="home-btn home-glow-blue">
-            <i class="ti ti-heart-rate-monitor"></i>
-            <span class="display">Cardio</span>
-          </button>
-          <button id="enter-evolucao" class="home-btn home-glow-gold">
-            <i class="ti ti-chart-line"></i>
-            <span class="display">Evolução</span>
-          </button>
-        </div>
+// "Upper2 (quinta-feira)" -> "Upper2": o dia da semana já aparece na semana
+function dayCleanName(title) {
+  const raw = String(title || "").trim();
+  const t = raw
+    .replace(/\(?\b(segunda|ter[cç]a|quarta|quinta|sexta|s[aá]bado|domingo)(-feira)?\b\)?/gi, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\b(de|do|da)\s*$/i, "")
+    .replace(/^[\s\-–—:·,]+|[\s\-–—:·,]+$/g, "");
+  return t || raw || "Treino";
+}
 
-        <button id="enter-feedback" class="home-btn home-glow-muted" style="position:relative;">
-          <i class="ti ti-message-circle"></i>
-          <span class="display">Feedbacks / Observações</span>
-          ${hasUnreadFeedbackFor(myClient, "aluno") ? unreadDotHTML() : ""}
-        </button>
-      </div>`;
+const normTitle = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").trim().toLowerCase();
+
+function isCardioTitle(title) {
+  return /cardio/.test(normTitle(title));
+}
+
+// sessões do cronômetro daquele treino. O id do dia muda a cada semana (cópia
+// com ids novos), então o título também vale como identificação.
+function daySessions(client, d) {
+  const t = normTitle(d.title);
+  return (client.workoutSessions || [])
+    .filter((x) => x.dayId === d.id || (t && normTitle(x.dayTitle) === t))
+    .sort((a, b) => (b.endedAt || 0) - (a.endedAt || 0));
+}
+
+function fmtMinutes(total) {
+  const m = Math.max(0, Math.round(Number(total) || 0));
+  return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}` : `${m} min`;
+}
+
+// "Quinta, 26/11"
+function dateKeyShort(dateKey) {
+  const [y, m, d] = String(dateKey).split("-").map(Number);
+  if (!y) return "";
+  const g = new Date(y, m - 1, d).getDay();
+  return `${PT_WEEKDAY[g === 0 ? 6 : g - 1]}, ${String(d).padStart(2, "0")}/${String(m).padStart(2, "0")}`;
+}
+
+// duração estimada: média das últimas sessões (ignora as de menos de 5 min,
+// que são toque sem querer). Sem histórico, não mostra nada.
+function estimatedMinutes(client, d) {
+  const list = daySessions(client, d).filter((x) => Number(x.durationMin) >= 5).slice(0, 3);
+  if (!list.length) return null;
+  return Math.round(list.reduce((n, x) => n + Number(x.durationMin), 0) / list.length);
+}
+
+function muscleFocus(d) {
+  const w = {};
+  for (const ex of d.exercises || []) if (ex.muscle) w[ex.muscle] = (w[ex.muscle] || 0) + (ex.sets || []).length;
+  return Object.entries(w).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([m]) => m).join(" · ");
+}
+
+function nextExerciseOf(d) {
+  for (const ex of d.exercises || []) {
+    if ((ex.sets || []).some((s) => !s.repsDone)) return ex;
   }
-  return `
-    ${topbarHTML(myClient ? myClient.name : "Meu treino", "modo aluno")}
-    <div class="main solo">
-      ${
-        myClient
-          ? clientAreaHTML(myClient, false)
-          : `<p class="muted-note" style="text-align:center;padding:60px 0;">Nenhuma ficha de treino vinculada ao seu email ainda. Fale com seu personal.</p>`
-      }
+  return null;
+}
+
+function homeDayState(client, d, wk) {
+  if (isTimerRunning(d)) return "prog";
+  const vol = dayVolume(d);
+  const session = (client.workoutSessions || []).some(
+    (x) => x.dayId === d.id && (x.weekKey || weekKeyOf(x.dateKey || wk)) === wk
+  );
+  if (session || (vol.total > 0 && vol.done === vol.total)) return "done";
+  return "pend";
+}
+
+// tudo que a tela inicial precisa saber, calculado de uma vez
+function studentHomeModel(client) {
+  const wk = weekKeyOf(todayKey());
+  const tIdx = todayWeekdayIndex();
+  const days = client.days || [];
+  const rows = days.map((d) => ({ d, wd: weekdayIndexOfTitle(d.title), st: homeDayState(client, d, wk) }));
+  const named = rows.length > 0 && rows.every((r) => r.wd >= 0);
+  const done = rows.filter((r) => r.st === "done").length;
+  const total = rows.length;
+  const running = rows.find((r) => r.st === "prog") || null;
+  const todays = named ? rows.filter((r) => r.wd === tIdx) : [];
+  const focus = running || todays.find((r) => r.st === "pend") || todays[todays.length - 1] || null;
+  const mode = !rows.length ? "empty" : !named ? "list" : !focus ? "rest" : focus.st;
+  const cols = [0, 1, 2, 3, 4, 5, 6].map((i) => {
+    const rs = rows.filter((r) => r.wd === i);
+    if (!rs.length) return { i, st: "rest", row: null };
+    const st = rs.some((r) => r.st === "prog") ? "prog" : rs.every((r) => r.st === "done") ? "done" : "pend";
+    return { i, st, row: rs.find((r) => r.st !== "done") || rs[0] };
+  });
+  // próximo treino: o primeiro ainda não feito depois de hoje; senão, o primeiro da semana que vem
+  let next = null, nextWhen = "";
+  if (named) {
+    const sorted = [...rows].sort((a, b) => a.wd - b.wd);
+    next = sorted.find((r) => r.wd > tIdx && r.st !== "done") || null;
+    if (next) nextWhen = next.wd === tIdx + 1 ? "Amanhã" : PT_WEEKDAY[next.wd];
+    else if (sorted.length) { next = sorted[0]; nextWhen = PT_WEEKDAY[next.wd]; } // da semana que vem
+  }
+  const weekMin = (client.workoutSessions || [])
+    .filter((x) => (x.weekKey || weekKeyOf(x.dateKey || wk)) === wk)
+    .reduce((n, x) => n + (Number(x.durationMin) || 0), 0);
+  return { wk, tIdx, rows, named, done, total, running, focus, mode, cols, next, nextWhen, weekMin };
+}
+
+function lastTrainerMessage(client) {
+  const list = [...(client.feedback || [])].filter((f) => f.from === "treinador").sort((a, b) => String(a.dateKey).localeCompare(String(b.dateKey)));
+  return list.length ? list[list.length - 1] : null;
+}
+
+function shRowHTML({ icon, label, value, go, dot, accent }) {
+  const inner = `<span class="sh-tile ${accent ? "accent" : ""}"><i class="ti ${icon}"></i></span>
+    <span class="sh-row-t"><span class="sh-row-l">${label}</span><span class="sh-row-v">${value}</span></span>
+    ${dot ? `<span class="sh-dot" aria-label="não lido"></span>` : ""}
+    ${go ? `<i class="ti ti-chevron-right sh-chev"></i>` : ""}`;
+  return go ? `<button type="button" class="sh-row" data-go="${go}">${inner}</button>` : `<div class="sh-row">${inner}</div>`;
+}
+
+function shNameClass(name) {
+  return name.length > 16 ? "xs" : name.length > 7 ? "sm" : "";
+}
+
+function studentHomeHTML(client) {
+  const m = studentHomeModel(client);
+  const first = (client.name || "").trim().split(/\s+/)[0] || "";
+  const date = new Date().toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" });
+  const top = `
+    <div class="sh-top">
+      <div>
+        <div class="sh-date">${escapeHTML(date)}</div>
+        <div class="display sh-hello">Olá, ${escapeHTML(first)}</div>
+      </div>
+      ${studentAvatarHTML(client.name)}
     </div>`;
+
+  if (m.mode === "empty") {
+    return top + `<div class="sh-card sh-empty">
+      <span class="sh-tile big"><i class="ti ti-barbell"></i></span>
+      <div class="display sh-empty-t">Sem treinos ainda</div>
+      <p class="muted-note">Seu personal ainda não montou os treinos desta semana.</p>
+    </div>`;
+  }
+
+  const f = m.focus;
+  const fd = f ? f.d : null;
+  const exCount = fd ? (fd.exercises || []).length : 0;
+  const setCount = fd ? (fd.exercises || []).reduce((n, e) => n + (e.sets || []).length, 0) : 0;
+  const vol = fd ? dayVolume(fd) : { done: 0, total: 0 };
+  const est = fd ? estimatedMinutes(client, fd) : null;
+  const wkSessions = fd ? daySessions(client, fd).filter((x) => (x.weekKey || weekKeyOf(x.dateKey || m.wk)) === m.wk) : [];
+  const spentMin = wkSessions.reduce((n, x) => n + (Number(x.durationMin) || 0), 0);
+  const cardio = fd && isCardioTitle(fd.title);
+  const cell = (v, l) => `<div class="sh-cell"><b>${v}</b><span>${l}</span></div>`;
+  const panel = (cells) => (cells.length ? `<div class="sh-stats">${cells.join("")}</div>` : "");
+
+  let hero = "";
+  if (m.mode === "list") {
+    hero = `<div class="sh-card"><div class="sh-label">HOJE</div>
+      <div class="display sh-name">Seus treinos</div>
+      <div class="sh-focus">${m.total} treino${m.total !== 1 ? "s" : ""} nesta semana</div>
+      <button type="button" class="sh-cta" data-act="list">Ver treinos</button></div>`;
+  } else if (m.mode === "rest") {
+    const allDone = m.total > 0 && m.done === m.total;
+    hero = `<div class="sh-card"><div class="sh-label muted">HOJE · ${escapeHTML(PT_WEEKDAY[m.tIdx].toUpperCase())}</div>
+      <div class="display sh-name sm">Descanso</div>
+      <div class="sh-focus">${allDone ? `Semana fechada com ${m.done} de ${m.total} treinos.` : "Hoje não tem treino programado."} Bom descanso${first ? ", " + escapeHTML(first) : ""}.</div></div>`;
+  } else {
+    const name = dayCleanName(fd.title);
+    const nameCls = shNameClass(name);
+    const focusLine = muscleFocus(fd);
+    const head = (label, cls) => `<div class="sh-label ${cls || ""}">${label}</div>
+      <div class="display sh-name ${nameCls}">${escapeHTML(name)}</div>${focusLine ? `<div class="sh-focus">${escapeHTML(focusLine)}</div>` : ""}`;
+    if (m.mode === "prog") {
+      const pct = vol.total ? Math.round((vol.done / vol.total) * 100) : 0;
+      hero = `<div class="sh-card">${head('<span class="sh-live"></span>EM ANDAMENTO')}
+        <div class="sh-timerrow"><span class="display sh-timer" id="workout-timer-display" data-started="${fd.timerStartedAt}">00:00</span>
+          ${vol.total ? `<span class="sh-focus"><b>${vol.done}</b> de ${vol.total} séries</span>` : ""}</div>
+        ${vol.total ? `<div class="sh-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${vol.total}" aria-valuenow="${vol.done}" aria-label="Séries feitas"><i style="width:${pct}%"></i></div>` : ""}
+        <button type="button" class="sh-cta" data-act="open" data-day="${fd.id}"><i class="ti ti-player-play-filled"></i> Continuar treino</button></div>`;
+    } else if (m.mode === "done") {
+      const cells = [];
+      if (spentMin) cells.push(cell(fmtMinutes(spentMin), "tempo"));
+      if (vol.total) cells.push(cell(`${vol.done}/${vol.total}`, "séries"));
+      if (exCount) cells.push(cell(exCount, `exercício${exCount !== 1 ? "s" : ""}`));
+      hero = `<div class="sh-card">${head(`<i class="ti ti-check"></i> HOJE · CONCLUÍDO`, "ok")}${panel(cells)}
+        <button type="button" class="sh-link" data-act="open" data-day="${fd.id}">Ver treino</button></div>`;
+    } else {
+      const cells = [];
+      if (exCount) cells.push(cell(exCount, `exercício${exCount !== 1 ? "s" : ""}`));
+      if (setCount) cells.push(cell(setCount, `série${setCount !== 1 ? "s" : ""}`));
+      if (est) cells.push(cell(`~${est} min`, "duração"));
+      const started = vol.done > 0;
+      hero = `<div class="sh-card">${head(cardio ? "HOJE · CARDIO" : "HOJE · TREINO")}${panel(cells)}
+        <button type="button" class="sh-cta" data-act="start" data-day="${fd.id}"><i class="ti ti-player-play-filled"></i> ${started ? "Continuar" : "Começar"} ${cardio ? "cardio" : "treino"}</button></div>`;
+    }
+  }
+
+  // semana
+  let week = "";
+  if (m.named) {
+    const pct = m.total ? Math.round((m.done / m.total) * 100) : 0;
+    const colHTML = m.cols.map((c) => {
+      const today = c.i === m.tIdx;
+      const stText = { done: "treino feito", pend: "treino pendente", prog: "treino em andamento", rest: "descanso" }[c.st];
+      const glyph =
+        c.st === "done" ? `<span class="sh-c done"><i class="ti ti-check"></i></span>`
+        : c.st === "prog" ? `<span class="sh-c prog"><i class="ti ti-player-play-filled"></i></span>`
+        : c.st === "pend" ? `<span class="sh-c pend ${today ? "today" : ""}"></span>`
+        : `<span class="sh-c rest"><i class="ti ti-moon"></i></span>`;
+      const label = `<span class="sh-wd">${PT_WEEKDAY_SHORT[c.i]}</span>`;
+      const aria = `${PT_WEEKDAY[c.i]}${today ? ", hoje" : ""}: ${stText}`;
+      return c.row
+        ? `<button type="button" class="sh-col ${today ? "today" : ""}" data-act="open" data-day="${c.row.d.id}" aria-label="${aria}">${label}${glyph}</button>`
+        : `<div class="sh-col ${today ? "today" : ""}" role="img" aria-label="${aria}">${label}${glyph}</div>`;
+    }).join("");
+    week = `<div class="sh-card sh-week">
+      <div class="sh-week-h"><span>Esta semana</span><span class="sh-count"><b>${m.done} de ${m.total}</b> treino${m.total !== 1 ? "s" : ""}</span></div>
+      <div class="sh-bar thin" role="progressbar" aria-valuemin="0" aria-valuemax="${m.total}" aria-valuenow="${m.done}" aria-label="Treinos da semana"><i style="width:${pct}%"></i></div>
+      <div class="sh-cols">${colHTML}</div>
+      <div class="sh-note">${m.weekMin ? `${fmtMinutes(m.weekMin)} de treino · ` : ""}Descanso não conta como falta</div></div>`;
+  } else {
+    const pct = m.total ? Math.round((m.done / m.total) * 100) : 0;
+    week = `<div class="sh-card sh-week">
+      <div class="sh-week-h"><span>Esta semana</span><span class="sh-count"><b>${m.done} de ${m.total}</b> treino${m.total !== 1 ? "s" : ""}</span></div>
+      <div class="sh-bar thin" role="progressbar" aria-valuemin="0" aria-valuemax="${m.total}" aria-valuenow="${m.done}" aria-label="Treinos da semana"><i style="width:${pct}%"></i></div></div>`;
+  }
+
+  // linhas do meio, conforme o momento
+  const last = fd && m.mode !== "done" ? daySessions(client, fd)[0] : null;
+  const rowLast = last
+    ? shRowHTML({ icon: "ti-clock", label: "Última vez", value: `${escapeHTML(dateKeyShort(last.dateKey || localDateKey(new Date(last.endedAt))))} · ${fmtMinutes(last.durationMin)}` })
+    : "";
+  const msg = lastTrainerMessage(client);
+  const unread = hasUnreadFeedbackFor(client, "aluno");
+  const rowMsg = msg
+    ? shRowHTML({ icon: "ti-message-circle", label: "Recado do personal", value: `“${escapeHTML(planClip(msg.text, 44))}”`, go: "feedback", dot: unread })
+    : "";
+  const rowNext = m.next
+    ? shRowHTML({
+        icon: "ti-calendar-event", label: "Próximo treino",
+        value: `${escapeHTML(m.nextWhen)} · ${escapeHTML(dayCleanName(m.next.d.title))} · ${(m.next.d.exercises || []).length} exercício${(m.next.d.exercises || []).length !== 1 ? "s" : ""}`,
+        go: `day:${m.next.d.id}`,
+      })
+    : "";
+  let rows = [];
+  if (m.mode === "prog") {
+    const ne = nextExerciseOf(fd);
+    rows = [ne ? shRowHTML({ icon: "ti-barbell", label: "Próximo exercício", value: `${escapeHTML(ne.name || "Exercício")} · ${escapeHTML(exSnap(ne).spec)}`, go: `day:${fd.id}` }) : "", rowLast];
+  } else if (m.mode === "done") {
+    const wroteToday = (client.feedback || []).some((x) => x.from === "aluno" && x.dateKey === todayKey());
+    rows = [rowNext, wroteToday ? rowMsg : shRowHTML({ icon: "ti-message-circle", label: "Como foi o treino?", value: "Deixe um feedback para o personal", go: "feedback", accent: true })];
+  } else if (m.mode === "rest") {
+    rows = [rowNext, shRowHTML({
+      icon: "ti-chart-line", label: "Resumo da semana",
+      value: m.weekMin ? `${m.done} treino${m.done !== 1 ? "s" : ""} · ${fmtMinutes(m.weekMin)} de treino` : `${m.done} de ${m.total} treinos`,
+      go: "evolucao",
+    })];
+  } else if (m.mode === "list") {
+    rows = [rowMsg];
+  } else {
+    rows = [rowLast, rowMsg || rowNext];
+  }
+  return top + hero + week + `<div class="sh-rows">${rows.filter(Boolean).join("")}</div>`;
+}
+
+function avatarGlyph(name) {
+  const c = String(name || "").trim()[0];
+  return c ? escapeHTML(c.toUpperCase()) : `<i class="ti ti-user"></i>`;
+}
+
+function studentAvatarHTML(name) {
+  return `<button type="button" class="sh-avatar" id="sh-avatar" aria-label="Menu do perfil" aria-haspopup="dialog">${avatarGlyph(name)}</button>`;
+}
+
+function studentNavHTML(tab, client) {
+  const t = (id, icon, label, extra) =>
+    `<button type="button" class="sh-tab ${tab === id ? "on" : ""}" data-tab="${id}" ${tab === id ? 'aria-current="page"' : ""} ${extra ? 'aria-label="Feedbacks, mensagem nova"' : ""}>
+      <span class="sh-pill"><i class="ti ${icon}"></i></span><span class="sh-tl">${label}</span>${extra ? `<span class="sh-tdot"></span>` : ""}</button>`;
+  return `<nav class="sh-nav" aria-label="Navegação principal"><div class="sh-nav-in">
+    ${t("inicio", "ti-home", "Início")}${t("cardio", "ti-heart-rate-monitor", "Cardio")}${t("evolucao", "ti-chart-line", "Evolução")}${t("feedback", "ti-message-circle", "Feedbacks", hasUnreadFeedbackFor(client, "aluno"))}
+  </div></nav>`;
+}
+
+function profileSheetHTML(name) {
+  const email = (auth.currentUser && auth.currentUser.email) || "";
+  return `<div class="sh-sheet-bg" id="sh-sheet-bg"></div>
+    <div class="sh-sheet" role="dialog" aria-modal="true" aria-label="Menu do perfil">
+      <div class="sh-grab"></div>
+      <div class="sh-who"><span class="sh-avatar big">${avatarGlyph(name)}</span>
+        <span><b>${escapeHTML(name || email)}</b>${name ? `<small>${escapeHTML(email)}</small>` : ""}</span></div>
+      <button type="button" class="sh-out" id="sh-logout"><i class="ti ti-logout"></i> Sair da conta</button>
+    </div>`;
+}
+
+function studentTab() {
+  return ui.cardioOpen ? "cardio" : ui.progOpen ? "evolucao" : ui.feedbackOpen ? "feedback" : "inicio";
+}
+
+function studentHTML() {
+  if (!myClient) {
+    return `
+      <div class="sh-top"><div class="display sh-hello">Meu treino</div>${studentAvatarHTML("")}</div>
+      <div class="sh-card sh-empty">
+        <span class="sh-tile big"><i class="ti ti-barbell"></i></span>
+        <div class="display sh-empty-t">Sem ficha ainda</div>
+        <p class="muted-note">Nenhuma ficha de treino vinculada ao seu email ainda. Fale com seu personal.</p>
+      </div>
+      ${ui.profileOpen ? profileSheetHTML("") : ""}`;
+  }
+  const home = !ui.studentEnteredTreinos && !ui.cardioOpen && !ui.progOpen && !ui.feedbackOpen;
+  const body = home
+    ? studentHomeHTML(myClient)
+    : `<div class="topbar"><div class="display name">${escapeHTML(myClient.name)}</div>${studentAvatarHTML(myClient.name)}</div>
+       <div class="main solo">${clientAreaHTML(myClient, false)}</div>`;
+  return `${body}${studentNavHTML(studentTab(), myClient)}${ui.profileOpen ? profileSheetHTML(myClient.name) : ""}`;
+}
+
+// vai para uma aba da barra de baixo: sempre sai de qualquer tela aberta
+function studentGoTab(tab) {
+  stopWorkoutClock();
+  ui.profileOpen = false;
+  ui.studentEnteredTreinos = false;
+  ui.activeDayId = null;
+  ui.dayFromHome = false;
+  ui.cardioOpen = false;
+  ui.progOpen = false;
+  ui.progMenu = null;
+  ui.progListOpen = false;
+  ui.feedbackOpen = false;
+  if (tab === "cardio") ui.cardioOpen = true;
+  else if (tab === "evolucao") ui.progOpen = true;
+  else if (tab === "feedback") { markFeedbackReadFor(myClient, "aluno"); ui.feedbackOpen = true; }
+  window.scrollTo(0, 0);
+  render();
+}
+
+function openDayFromHome(dayId) {
+  ui.activeDayId = dayId;
+  ui.studentEnteredTreinos = true;
+  ui.dayFromHome = true;
+  window.scrollTo(0, 0);
+  render();
+}
+
+function wireStudentChrome() {
+  const av = el("sh-avatar");
+  if (av) av.onclick = () => { ui.profileOpen = true; render(); };
+  const bg = el("sh-sheet-bg");
+  if (bg) bg.onclick = () => { ui.profileOpen = false; render(); };
+  const out = el("sh-logout");
+  if (out) out.onclick = doLogout;
+  document.querySelectorAll("[data-tab]").forEach((b) => { b.onclick = () => studentGoTab(b.dataset.tab); });
+}
+
+function wireStudentHome() {
+  document.querySelectorAll("[data-act]").forEach((b) => {
+    b.onclick = async () => {
+      const act = b.dataset.act;
+      if (act === "list") { ui.studentEnteredTreinos = true; ui.activeDayId = null; ui.dayFromHome = false; render(); return; }
+      const dayId = b.dataset.day;
+      if (act === "open") { openDayFromHome(dayId); return; }
+      if (act === "start") {
+        const c = latestClient(myClient);
+        const day = (c.days || []).find((d) => d.id === dayId);
+        if (!day) return;
+        if (!isTimerRunning(day)) {
+          b.disabled = true;
+          const nextDays = (c.days || []).map((d) => (d.id === dayId ? { ...d, timerStartedAt: Date.now() } : d));
+          await saveClient(c.id, { days: nextDays });
+        }
+        openDayFromHome(dayId);
+      }
+    };
+  });
+  document.querySelectorAll("[data-go]").forEach((b) => {
+    b.onclick = () => {
+      const go = b.dataset.go;
+      if (go.startsWith("day:")) openDayFromHome(go.slice(4));
+      else studentGoTab(go);
+    };
+  });
+  startWorkoutClock();
 }
 
 // ---------------- ÁREA DE TREINOS (compartilhada treinador/aluno) ----------------
@@ -1687,29 +2032,18 @@ function startWorkoutClock() {
     if (!el2) { stopWorkoutClock(); return; }
     const elapsed = Math.max(0, Date.now() - startedAt);
     const totalSec = Math.floor(elapsed / 1000);
-    const mm = String(Math.floor(totalSec / 60)).padStart(2, "0");
+    const hh = Math.floor(totalSec / 3600);
+    const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
     const ss = String(totalSec % 60).padStart(2, "0");
-    el2.textContent = `${mm}:${ss}`;
+    el2.textContent = hh > 0 ? `${hh}:${mm}:${ss}` : `${mm}:${ss}`;
   };
   tick();
   workoutClockInterval = setInterval(tick, 1000);
 }
 
-// Treino curto: o treinador marca quais exercícios são `priority`. Quando o
-// aluno liga o modo curto do dia (`day.shortOn`), os que não são prioridade
-// ficam de fora hoje — sem sair do plano — a não ser que ele reative um por um
-// (`ex.shortKeep`). Os dois campos só valem na semana em que foram marcados:
-// a virada da semana apaga (veja `resetWeekFlags`).
-function exerciseActive(day, ex) {
-  return !(day && day.shortOn && !ex.priority && !ex.shortKeep);
-}
-
-// `activeOnly`: o aluno vê o contador só do que ele vai fazer hoje (treino curto
-// completo = 100%). O treinador vê tudo, pra enxergar o que ficou abaixo do plano.
-function dayVolume(day, activeOnly = false) {
+function dayVolume(day) {
   let total = 0, done = 0;
   for (const ex of day.exercises || []) {
-    if (activeOnly && !exerciseActive(day, ex)) continue;
     for (const s of ex.sets || []) {
       total++;
       if (s.repsDone) done++;
@@ -1800,10 +2134,9 @@ function addMuscleCount(byMuscle, muscle, weight, done) {
   if (done) byMuscle[muscle].done += weight;
 }
 
-function muscleVolume(day, activeOnly = false) {
+function muscleVolume(day) {
   const byMuscle = {};
   for (const ex of day.exercises || []) {
-    if (activeOnly && !exerciseActive(day, ex)) continue;
     for (const s of ex.sets || []) {
       addMuscleCount(byMuscle, ex.muscle, 1, !!s.repsDone);
       addMuscleCount(byMuscle, ex.synergist, 0.5, !!s.repsDone);
@@ -1878,7 +2211,7 @@ function clientAreaHTMLInner(client, editable) {
       <div class="grid ${editable ? "" : "stacked"}">
         ${(client.days || [])
           .map((d, dayIdx, dayArr) => {
-            const vol = dayVolume(d, !editable);
+            const vol = dayVolume(d);
             const sessionLine = isTimerRunning(d)
               ? `<div class="count" style="color:var(--red);display:flex;align-items:center;gap:3px;"><i class="ti ti-player-play" style="font-size:10px;"></i> em andamento</div>`
               : daySessionLabel(client, d.id)
@@ -1912,7 +2245,7 @@ function clientAreaHTMLInner(client, editable) {
 
   return `
     <div class="day-head">
-      <button class="back" id="back-to-grid"><i class="ti ti-chevron-left"></i> Semana</button>
+      <button class="back" id="back-to-grid"><i class="ti ti-chevron-left"></i> ${!editable && ui.dayFromHome ? "Início" : "Semana"}</button>
       <span style="color:var(--red); flex-shrink:0; display:flex; align-items:center;">${dayIcon(day.title)}</span>
       ${
         editable
@@ -1923,9 +2256,9 @@ function clientAreaHTMLInner(client, editable) {
     </div>
     ${
       (() => {
-        const vol = dayVolume(day, !editable);
+        const vol = dayVolume(day);
         if (vol.total === 0) return "";
-        const byMuscle = muscleVolume(day, !editable);
+        const byMuscle = muscleVolume(day);
         const totalLine = `<div class="muted-note" style="margin:-10px 0 8px; color:${vol.done === vol.total ? "#639922" : "var(--muted)"};">${vol.done}/${vol.total} séries feitas</div>`;
         const muscleLine =
           byMuscle.length > 0
@@ -1941,7 +2274,12 @@ function clientAreaHTMLInner(client, editable) {
         return totalLine + muscleLine;
       })()
     }
-    ${shortModeHTML(day, editable, client)}
+    ${
+      (() => {
+        const lbl = client.__planId ? "" : daySessionLabel(client, day.id);
+        return lbl ? `<div class="muted-note" style="margin:-6px 0 12px;display:flex;align-items:center;gap:4px;"><i class="ti ti-clock"></i> Tempo de treino: ${lbl}</div>` : "";
+      })()
+    }
     ${
       !isTimerRunning(day)
         ? `<button type="button" class="cta" id="start-workout" style="display:flex;align-items:center;justify-content:center;gap:8px;margin-bottom:14px;">
@@ -1994,51 +2332,6 @@ function studentNoteHTML(ex) {
     </div>`;
 }
 
-// bloco do topo do treino: o aluno escolhe entre treino completo e curto; o
-// treinador só vê o resumo e se o aluno ligou o modo curto hoje. Só aparece
-// quando o treinador marcou alguma prioridade, mas não todas.
-function shortModeHTML(day, editable, client) {
-  if (client.__planId) return "";
-  const exs = day.exercises || [];
-  const prio = exs.filter((e) => e.priority);
-  if (!prio.length || prio.length === exs.length) return "";
-  const count = (list) => list.reduce((n, e) => n + (e.sets || []).length, 0);
-  const on = !!day.shortOn;
-  const active = exs.filter((e) => exerciseActive(day, e));
-  const summary = `${active.length} exercício${active.length !== 1 ? "s" : ""} · ${count(active)} séries`;
-  if (editable) {
-    return `<div class="muted-note" style="margin:-4px 0 12px;display:flex;align-items:center;gap:6px;">
-        <i class="ti ti-star-filled" style="color:var(--red);font-size:12px;"></i>
-        ${on ? `O aluno ligou o treino curto neste treino (${summary}).` : `Treino curto: ${prio.length} exercício${prio.length !== 1 ? "s" : ""} prioritário${prio.length !== 1 ? "s" : ""} (${count(prio)} séries).`}
-      </div>`;
-  }
-  const btn = (mode, label, selected) =>
-    `<button type="button" class="dashed-btn" data-shortmode="${mode}" aria-pressed="${selected}" style="flex:1;justify-content:center;min-height:44px;${selected ? "background:var(--redDim);border:1px solid var(--red);color:var(--chalk);font-weight:700;" : ""}">${label}</button>`;
-  return `
-    <div id="short-mode" style="background:var(--panel);border:1px solid ${on ? "var(--red)" : "var(--line)"};border-radius:12px;padding:12px;margin-bottom:14px;">
-      <div style="font-size:13px;font-weight:700;margin-bottom:2px;">Quanto tempo você tem hoje?</div>
-      <div class="muted-note" style="margin-bottom:10px;">${summary}</div>
-      <div style="display:flex;gap:8px;">
-        ${btn("off", "Treino completo", !on)}
-        ${btn("on", "Treino curto", on)}
-      </div>
-      ${on ? `<div class="muted-note" style="margin-top:8px;">O que ficou de fora continua no seu plano. Toque em Reativar se quiser fazer algum.</div>` : ""}
-    </div>`;
-}
-
-// exercício que ficou de fora do treino curto: cartão enxuto, com a opção de
-// trazer de volta
-function leftOutExerciseHTML(ex) {
-  return `
-    <div class="ex-card" data-exid="${ex.id}" style="opacity:.6;">
-      <div class="ex-top">
-        <div class="ex-name">${escapeHTML(ex.name || "Exercício")}</div>
-        <span class="muscle-tag">Fica de fora hoje</span>
-      </div>
-      <button type="button" class="dashed-btn" data-shortkeep="${ex.id}" data-keep="1" style="margin-top:8px;min-height:44px;"><i class="ti ti-arrow-back-up"></i> Reativar</button>
-    </div>`;
-}
-
 // faixa que aparece no exercício trocado (aluno e treinador)
 function swapBannerHTML(ex, editable) {
   const from = swapOriginalName(ex);
@@ -2055,7 +2348,6 @@ function swapBannerHTML(ex, editable) {
 }
 
 function exerciseHTML(ex, editable, index, total, client, day) {
-  if (!editable && day && !exerciseActive(day, ex)) return leftOutExerciseHTML(ex);
   const collapsed = isCollapsed(ex.id);
   return `
     <div class="ex-card" data-exid="${ex.id}">
@@ -2064,11 +2356,6 @@ function exerciseHTML(ex, editable, index, total, client, day) {
           editable
             ? `<input class="ex-name" data-field="name" enterkeyhint="done" placeholder="Exercício" value="${attr(ex.name)}" />`
             : `<div class="ex-name">${escapeHTML(ex.name || "Exercício")}</div>`
-        }
-        ${
-          editable && !client.__planId
-            ? `<button class="move-btn" data-prio="${ex.id}" aria-pressed="${!!ex.priority}" aria-label="${ex.priority ? "Prioridade no treino curto: tocar para tirar" : "Marcar como prioridade no treino curto"}" title="${ex.priority ? "Prioridade no treino curto" : "Marcar como prioridade no treino curto"}"><i class="ti ${ex.priority ? "ti-star-filled" : "ti-star"}" style="${ex.priority ? "color:var(--red);" : ""}"></i></button>`
-            : ""
         }
         ${
           editable
@@ -2082,11 +2369,6 @@ function exerciseHTML(ex, editable, index, total, client, day) {
         <button class="ex-toggle ${collapsed ? "collapsed" : ""}" data-toggle="${ex.id}" aria-label="Abrir/fechar exercício">▾</button>
       </div>
       ${ex.swap && !client.__planId ? swapBannerHTML(ex, editable) : ""}
-      ${
-        !editable && day && day.shortOn && ex.shortKeep && !ex.priority
-          ? `<button type="button" class="dashed-btn" data-shortkeep="${ex.id}" data-keep="0" style="min-height:44px;"><i class="ti ti-eye-off"></i> Deixar de fora de novo</button>`
-          : ""
-      }
       ${
         editable
           ? `<div style="display:flex; gap:6px; flex-wrap:wrap;">
@@ -2431,7 +2713,13 @@ function wireClientAreaInner(client, editable) {
 
   // detalhe do dia
   const backBtn = el("back-to-grid");
-  if (backBtn) backBtn.onclick = () => { stopWorkoutClock(); ui.activeDayId = null; render(); };
+  if (backBtn) backBtn.onclick = () => {
+    stopWorkoutClock();
+    ui.activeDayId = null;
+    // veio da tela inicial: volta pra ela, não pra lista de treinos
+    if (ui.dayFromHome) { ui.dayFromHome = false; ui.studentEnteredTreinos = false; }
+    render();
+  };
 
   const startBtn = el("start-workout");
   if (startBtn) {
@@ -2508,55 +2796,6 @@ function wireClientAreaInner(client, editable) {
       if (!confirm(`Excluir "${exName}"? Essa ação não pode ser desfeita.`)) return;
       const days = (client.days || []).map((d) =>
         d.id === ui.activeDayId ? { ...d, exercises: (d.exercises || []).filter((ex) => ex.id !== btn.dataset.rmex) } : d
-      );
-      updateDays(client, days);
-    };
-  });
-
-  // treino curto: estrela do treinador (prioridade), botões do aluno (completo /
-  // curto) e Reativar. Cada gravação parte da versão mais nova da ficha.
-  document.querySelectorAll("[data-prio]").forEach((btn) => {
-    btn.onclick = () => {
-      const exId = btn.dataset.prio;
-      const days = (latestClient(client).days || []).map((d) =>
-        d.id === ui.activeDayId
-          ? { ...d, exercises: (d.exercises || []).map((ex) => (ex.id === exId ? { ...ex, priority: !ex.priority } : ex)) }
-          : d
-      );
-      updateDays(client, days);
-    };
-  });
-
-  document.querySelectorAll("[data-shortmode]").forEach((btn) => {
-    btn.onclick = () => {
-      const on = btn.dataset.shortmode === "on";
-      const days = (latestClient(client).days || []).map((d) => {
-        if (d.id !== ui.activeDayId) return d;
-        if (on) return { ...d, shortOn: weekKeyOf(todayKey()) };
-        // voltar ao completo limpa as reativações: o treino inteiro volta
-        const { shortOn, ...rest } = d;
-        return { ...rest, exercises: (d.exercises || []).map(({ shortKeep, ...ex }) => ex) };
-      });
-      updateDays(client, days);
-    };
-  });
-
-  document.querySelectorAll("[data-shortkeep]").forEach((btn) => {
-    btn.onclick = () => {
-      const exId = btn.dataset.shortkeep;
-      const keep = btn.dataset.keep === "1";
-      const days = (latestClient(client).days || []).map((d) =>
-        d.id === ui.activeDayId
-          ? {
-              ...d,
-              exercises: (d.exercises || []).map((ex) => {
-                if (ex.id !== exId) return ex;
-                if (keep) return { ...ex, shortKeep: weekKeyOf(todayKey()) };
-                const { shortKeep, ...rest } = ex;
-                return rest;
-              }),
-            }
-          : d
       );
       updateDays(client, days);
     };
@@ -5194,4 +5433,15 @@ window.addEventListener("load", () => {
   if (isIOS() && !isStandalone()) {
     setTimeout(() => showInstallBanner("ios"), 1500);
   }
+});
+
+// teclado aberto: a barra de baixo some, senão ela fica por cima do campo
+document.addEventListener("focusin", (e) => {
+  if (e.target && e.target.matches && e.target.matches("input:not([type=checkbox]):not([type=radio]), textarea")) document.body.classList.add("kbd");
+});
+document.addEventListener("focusout", () => {
+  setTimeout(() => {
+    const a = document.activeElement;
+    if (!(a && a.matches && a.matches("input:not([type=checkbox]):not([type=radio]), textarea"))) document.body.classList.remove("kbd");
+  }, 50);
 });
