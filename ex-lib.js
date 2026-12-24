@@ -8,6 +8,27 @@ const EXLIB_MUSCLES = {
 const EXLIB_BY_NAME = { "Deltoide posterior": /rear|reverse.*fly|face.?pull/i, "Adutores": /adduct|sumo|copenhagen/i };
 let exLibList = null;
 
+// termos em português -> nomes em inglês da biblioteca (os mais longos primeiro)
+const EXLIB_PT = [
+  ["levantamento terra", "deadlift"], ["elevacao lateral", "lateral raise"], ["elevacao frontal", "front raise"],
+  ["elevacao pelvica", "hip thrust"], ["cadeira extensora", "leg extension"], ["cadeira flexora", "seated leg curl"],
+  ["mesa flexora", "lying leg curl"], ["panturrilha", "calf"], ["agachamento", "squat"], ["supino", "bench press"],
+  ["remada", "row"], ["rosca", "curl"], ["puxada", "pulldown"], ["desenvolvimento", "press"], ["crucifixo", "fly"],
+  ["afundo", "lunge"], ["avanco", "lunge"], ["flexao", "push up"], ["barra fixa", "pull up"], ["paralelas", "dip"],
+  ["prancha", "plank"], ["abdominal", "crunch"], ["encolhimento", "shrug"], ["inclinado", "incline"],
+  ["declinado", "decline"], ["halteres", "dumbbell"], ["halter", "dumbbell"], ["barra", "barbell"],
+  ["polia", "cable"], ["cabo", "cable"], ["maquina", "machine"], ["sentado", "seated"], ["deitado", "lying"],
+  ["em pe", "standing"], ["unilateral", "single"], ["martelo", "hammer"], ["bulgaro", "bulgarian"],
+];
+const exLibNorm = (s) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/-/g, " ").trim();
+function exLibMatches(name, query) {
+  const n = exLibNorm(name);
+  let q = exLibNorm(query);
+  if (n.includes(q)) return true;
+  EXLIB_PT.forEach(([pt, en]) => { q = q.replace(new RegExp("\\b" + pt + "\\b", "g"), en); });
+  return q.split(/\s+/).filter((w) => !["de", "com", "no", "na"].includes(w)).every((w) => n.includes(w));
+}
+
 function exLibImgs(id, frames) {
   return frames.map((f) => `<img src="./ex-lib/${encodeURIComponent(id)}/${f}.webp" loading="lazy" alt="" style="flex:1;min-width:0;height:110px;object-fit:contain;background:#fff;border-radius:8px;" />`).join("");
 }
@@ -27,6 +48,8 @@ async function openExLib(muscle, onPick) {
     <div style="display:flex;justify-content:space-between;align-items:center;"><b style="font-size:20px;">Fotos recomendadas</b>
     <button data-close style="min-height:44px;background:none;border:0;color:#fff;">Fechar</button></div>
     <div style="color:#38c8ff;">Músculo alvo: ${muscle}</div>
+    <input type="search" data-search placeholder="Pesquisar pelo nome" aria-label="Pesquisar pelo nome" style="min-height:48px;padding:0 16px;border-radius:12px;border:1.5px solid #38c8ff;background:#121722;color:#fff;font-size:16px;">
+    <div data-empty hidden>Nenhum exercício com esse nome neste músculo.</div>
     ${list.map((x) => `<button data-pick="${x.id}" style="padding:12px;border-radius:16px;border:1.5px solid #3df5a6;background:#121722;color:#fff;text-align:left;">
       <span style="display:flex;gap:8px;">${exLibImgs(x.id, x.f)}</span><span style="display:block;margin-top:8px;">${x.n}</span></button>`).join("") || "Nenhuma foto para esse músculo."}
   </div>`;
@@ -37,6 +60,15 @@ async function openExLib(muscle, onPick) {
     const x = list.find((i) => i.id === b.dataset.pick);
     box.remove();
     onPick({ id: x.id, f: x.f });
+  };
+  box.querySelector("[data-search]").oninput = (ev) => {
+    let shown = 0;
+    box.querySelectorAll("[data-pick]").forEach((b) => {
+      const ok = exLibMatches(b.textContent, ev.target.value);
+      b.style.display = ok ? "" : "none";
+      if (ok) shown++;
+    });
+    box.querySelector("[data-empty]").hidden = shown > 0 || !list.length;
   };
   document.body.appendChild(box);
 }
