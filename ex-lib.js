@@ -12,7 +12,7 @@ let exLibList = null;
 const EXLIB_PT = [
   ["levantamento terra", "deadlift"], ["elevacao lateral", "lateral raise"], ["elevacao frontal", "front raise"],
   ["elevacao pelvica", "hip thrust"], ["cadeira extensora", "leg extension"], ["cadeira flexora", "seated leg curl"],
-  ["mesa flexora", "lying leg curl"], ["panturrilha", "calf"], ["agachamento", "squat"], ["supino", "bench press"],
+  ["mesa flexora", "lying leg curl"], ["panturrilha", "calf"], ["agachamento", "squat"], ["supino", "press"],
   ["remada", "row"], ["rosca", "curl"], ["puxada", "pulldown"], ["desenvolvimento", "press"], ["crucifixo", "fly"],
   ["afundo", "lunge"], ["avanco", "lunge"], ["flexao", "push up"], ["barra fixa", "pull up"], ["paralelas", "dip"],
   ["prancha", "plank"], ["abdominal", "crunch"], ["encolhimento", "shrug"], ["inclinado", "incline"],
