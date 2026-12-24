@@ -1,4 +1,4 @@
-const CACHE = "meu-treino-v97";
+const CACHE = "meu-treino-v98";
 const CORE_FILES = [
   "./index.html",
   "./app.js",

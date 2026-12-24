@@ -2909,8 +2909,8 @@ function wireClientAreaInner(client, editable) {
     const exLibBtn = card.querySelector(`[data-exlib="${exId}"]`);
     if (exLibBtn) exLibBtn.onclick = () => {
       const muscle = card.querySelector('[data-field="muscle"]')?.value;
-      if (!muscle) return alert("Escolha primeiro o músculo principal do exercício.");
-      openExLib(muscle, setLibImg);
+      const name = (client.days || []).find((d) => d.id === ui.activeDayId)?.exercises?.find((ex) => ex.id === exId)?.name;
+      openExLib(muscle, name, setLibImg);
     };
     const rmLibBtn = card.querySelector(`[data-rmlib="${exId}"]`);
     if (rmLibBtn) rmLibBtn.onclick = () => { if (confirm("Remover essa foto?")) setLibImg(null); };
