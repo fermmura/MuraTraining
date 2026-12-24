@@ -1,7 +1,8 @@
-const CACHE = "meu-treino-v94";
+const CACHE = "meu-treino-v95";
 const CORE_FILES = [
   "./index.html",
   "./app.js",
+  "./ex-lib.js",
   "./firebase-config.js",
   "./manifest.json",
   "./icon-192.png",
@@ -22,7 +23,7 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== "ex-lib").map((k) => caches.delete(k))))
   );
   self.clients.claim();
 });
@@ -33,6 +34,13 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== location.origin) return; // deixa passar chamadas ao Firebase/Google Fonts
+
+  // imagens da biblioteca: cache próprio, que não é apagado a cada versão
+  if (url.pathname.includes("/ex-lib/") && url.pathname.endsWith(".webp")) {
+    event.respondWith(caches.open("ex-lib").then((c) => c.match(event.request).then((hit) =>
+      hit || fetch(event.request).then((res) => { if (res.ok) c.put(event.request, res.clone()); return res; }))));
+    return;
+  }
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

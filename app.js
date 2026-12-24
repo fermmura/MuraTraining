@@ -430,7 +430,7 @@ function hasWeekFlags(days) {
 // troca gravada em `ex.swap`: o banner com "Desfazer troca", a volta ao original
 // na virada de semana (`resetWeekFlags`) e ao clonar (`cloneDaysWithNewIds`).
 // `ex.swap.from` guarda tudo do original; `ex.swap.week` diz de que semana é.
-const SWAP_KEYS = ["photoUrl", "hasPhoto", "videoUrl", "studentNote", "studentNoteAt"];
+const SWAP_KEYS = ["photoUrl", "hasPhoto", "libImg", "videoUrl", "studentNote", "studentNoteAt"];
 
 function swapOriginalName(ex) {
   return ex && ex.swap && ex.swap.from && ex.swap.from.name ? ex.swap.from.name : ex ? ex.name : "";
@@ -836,7 +836,7 @@ function exSnap(ex) {
     notes: String(ex.notes || "").trim(),
     // só a carga que o TREINADOR prescreveu (a do aluno muda toda hora e não é "atualização")
     loads: sets.map((s, i) => (s.loadSetByTrainer ? `${i}:${s.load || ""}` : s.tload !== undefined ? `${i}:${s.tload}` : "")).filter(Boolean).join("|"),
-    extra: JSON.stringify([ex.muscle || "", ex.synergist || "", ex.videoUrl || "", !!(ex.photoUrl || ex.hasPhoto)]),
+    extra: JSON.stringify([ex.muscle || "", ex.synergist || "", ex.videoUrl || "", !!(ex.photoUrl || ex.hasPhoto), ex.libImg?.id || ""]),
   };
 }
 
@@ -2397,8 +2397,13 @@ function exerciseHTML(ex, editable, index, total, client, day) {
                   <img src="${escapeHTML(ex.photoUrl || "")}" alt="Foto do exercício ${escapeHTML(ex.name || "")}" data-viewphoto="${ex.id}" data-photo-pending="${!ex.photoUrl && ex.hasPhoto ? "1" : ""}" style="width:100%;max-height:220px;object-fit:cover;border-radius:8px;display:block;cursor:zoom-in;background:#1a1a1a;" />
                   ${editable ? `<button data-rmphoto="${ex.id}" class="rm-x" style="position:absolute;top:6px;right:6px;background:rgba(0,0,0,.6);border-radius:6px;padding:4px;"><i class="ti ti-trash"></i></button>` : ""}
                 </div>`
+              : ex.libImg
+              ? `<div style="margin-top:8px;display:flex;gap:8px;align-items:center;">${exLibImgs(ex.libImg.id, ex.libImg.f)}
+                  ${editable ? `<button data-rmlib="${ex.id}" class="rm-x" aria-label="Remover foto"><i class="ti ti-trash"></i></button>` : ""}
+                </div>`
               : editable
-              ? `<label class="dashed-btn" style="margin-top:8px;display:inline-flex;cursor:pointer;">
+              ? `<button data-exlib="${ex.id}" class="dashed-btn" style="margin-top:8px;margin-right:6px;display:inline-flex;cursor:pointer;"><i class="ti ti-sparkles"></i> Fotos recomendadas</button>
+                <label class="dashed-btn" style="margin-top:8px;display:inline-flex;cursor:pointer;">
                   <i class="ti ti-photo-plus"></i> Adicionar foto
                   <input type="file" accept="image/*" data-photoinput="${ex.id}" class="hidden" />
                 </label>
@@ -2893,6 +2898,22 @@ function wireClientAreaInner(client, editable) {
         }
       };
     }
+
+    const setLibImg = (libImg) => {
+      const days = (client.days || []).map((d) => {
+        if (d.id !== ui.activeDayId) return d;
+        return { ...d, exercises: (d.exercises || []).map((ex) => (ex.id === exId ? { ...ex, libImg } : ex)) };
+      });
+      updateDays(client, days);
+    };
+    const exLibBtn = card.querySelector(`[data-exlib="${exId}"]`);
+    if (exLibBtn) exLibBtn.onclick = () => {
+      const muscle = card.querySelector('[data-field="muscle"]')?.value;
+      if (!muscle) return alert("Escolha primeiro o músculo principal do exercício.");
+      openExLib(muscle, setLibImg);
+    };
+    const rmLibBtn = card.querySelector(`[data-rmlib="${exId}"]`);
+    if (rmLibBtn) rmLibBtn.onclick = () => { if (confirm("Remover essa foto?")) setLibImg(null); };
 
     const viewPhotoEl = card.querySelector(`[data-viewphoto="${exId}"]`);
     if (viewPhotoEl) {
