@@ -10,7 +10,7 @@ let exLibList = null;
 
 // termos em português -> nomes em inglês da biblioteca (os mais longos primeiro)
 const EXLIB_PT = [
-  ["levantamento terra", "deadlift"], ["triceps testa", "skull crusher"], ["frances", "overhead triceps"], ["voador", "pec deck"], ["elevacao lateral", "lateral raise"], ["elevacao frontal", "front raise"],
+  ["levantamento terra", "deadlift"], ["supino reto", "bench press"], ["supino inclinado", "incline press"], ["agachamento livre", "barbell back squat"], ["triceps testa", "skull crusher"], ["frances", "overhead triceps"], ["voador", "pec deck"], ["elevacao lateral", "lateral raise"], ["elevacao frontal", "front raise"],
   ["elevacao pelvica", "hip thrust"], ["cadeira extensora", "leg extension"], ["cadeira flexora", "seated leg curl"],
   ["mesa flexora", "lying leg curl"], ["panturrilha", "calf"], ["agachamento", "squat"], ["supino", "press"],
   ["remada", "row"], ["rosca", "curl"], ["puxada", "pulldown"], ["desenvolvimento", "press"], ["crucifixo", "fly"],
