@@ -10,7 +10,7 @@ let exLibList = null;
 
 // termos em português -> nomes em inglês da biblioteca (os mais longos primeiro)
 const EXLIB_PT = [
-  ["levantamento terra", "deadlift"], ["supino reto", "bench press"], ["supino inclinado", "incline press"], ["agachamento livre", "barbell back squat"], ["triceps testa", "skull crusher"], ["frances", "overhead triceps"], ["voador", "pec deck"], ["elevacao lateral", "lateral raise"], ["elevacao frontal", "front raise"],
+  ["levantamento terra", "deadlift"], ["supino reto", "barbell bench press"], ["rosca direta", "barbell curl"], ["puxada frontal", "lat pulldown"], ["supino inclinado", "incline press"], ["agachamento livre", "barbell back squat"], ["triceps testa", "skull crusher"], ["frances", "overhead triceps"], ["voador", "pec deck"], ["elevacao lateral", "lateral raise"], ["elevacao frontal", "front raise"],
   ["elevacao pelvica", "hip thrust"], ["cadeira extensora", "leg extension"], ["cadeira flexora", "seated leg curl"],
   ["mesa flexora", "lying leg curl"], ["panturrilha", "calf"], ["agachamento", "squat"], ["supino", "press"],
   ["remada", "row"], ["rosca", "curl"], ["puxada", "pulldown"], ["desenvolvimento", "press"], ["crucifixo", "fly"],
@@ -44,6 +44,24 @@ function exLibByName(all, name) {
     const hit = words.filter((w) => n.includes(w)).length;
     return { x, cover: hit / words.length, score: hit / words.length + hit / n.length };
   }).filter((r) => r.cover >= 0.5).sort((a, b) => b.score - a.score).slice(0, 8).map((r) => r.x);
+}
+
+// só reconhece quando as palavras batem exatamente (senão o personal escolhe)
+function exLibExact(all, name) {
+  let q = exLibNorm(name || "");
+  EXLIB_PT.forEach(([pt, en]) => { q = q.replace(new RegExp("\\b" + pt + "\\b", "g"), en); });
+  const key = (s) => s.split(/\s+/).filter((w) => w && !["de", "com", "no", "na"].includes(w)).sort().join(" ");
+  const found = all.filter((x) => key(exLibNorm(x.n)) === key(q));
+  return found.length === 1 ? { id: found[0].id, f: found[0].f, auto: true } : null;
+}
+
+async function exLibRecognize(name) {
+  try {
+    if (!exLibList) exLibList = await (await fetch("./ex-lib/index.json")).json();
+    return exLibExact(exLibList, name);
+  } catch (e) {
+    return null;
+  }
 }
 
 async function openExLib(muscle, name, onPick) {

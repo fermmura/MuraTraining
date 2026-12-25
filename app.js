@@ -2849,6 +2849,8 @@ function wireClientAreaInner(client, editable) {
             exercises: (d.exercises || []).map((ex) => {
               if (ex.id !== exId) return ex;
               const patch = { [field]: input.value };
+              // foto colocada sozinha sai quando o nome muda
+              if (field === "name" && ex.libImg?.auto) patch.libImg = null;
               // se o nome mudou e o músculo ainda não foi escolhido, tenta adivinhar sozinho
               // (músculo principal + sinergista, quando o exercício for composto)
               if (field === "name" && !ex.muscle) {
@@ -2864,6 +2866,22 @@ function wireClientAreaInner(client, editable) {
           };
         });
         updateDays(client, days);
+        if (field !== "name") return;
+        const dayId = ui.activeDayId;
+        const name = input.value;
+        exLibRecognize(name).then((libImg) => {
+          if (!libImg) return;
+          let changed = false;
+          const next = (latestClient(client).days || []).map((d) => {
+            if (d.id !== dayId) return d;
+            return { ...d, exercises: (d.exercises || []).map((ex) => {
+              if (ex.id !== exId || ex.name !== name || ex.libImg || ex.photoUrl || ex.hasPhoto) return ex;
+              changed = true;
+              return { ...ex, libImg };
+            }) };
+          });
+          if (changed) updateDays(client, next);
+        });
       };
     });
 
@@ -2900,7 +2918,7 @@ function wireClientAreaInner(client, editable) {
     }
 
     const setLibImg = (libImg) => {
-      const days = (client.days || []).map((d) => {
+      const days = (latestClient(client).days || []).map((d) => {
         if (d.id !== ui.activeDayId) return d;
         return { ...d, exercises: (d.exercises || []).map((ex) => (ex.id === exId ? { ...ex, libImg } : ex)) };
       });
@@ -2909,7 +2927,7 @@ function wireClientAreaInner(client, editable) {
     const exLibBtn = card.querySelector(`[data-exlib="${exId}"]`);
     if (exLibBtn) exLibBtn.onclick = () => {
       const muscle = card.querySelector('[data-field="muscle"]')?.value;
-      const name = (client.days || []).find((d) => d.id === ui.activeDayId)?.exercises?.find((ex) => ex.id === exId)?.name;
+      const name = (latestClient(client).days || []).find((d) => d.id === ui.activeDayId)?.exercises?.find((ex) => ex.id === exId)?.name;
       openExLib(muscle, name, setLibImg);
     };
     const rmLibBtn = card.querySelector(`[data-rmlib="${exId}"]`);
